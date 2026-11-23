@@ -6,6 +6,11 @@
       "id": "m1-suite",
       "feature": "0001",
       "run": "npm install --no-audit --no-fund && npm test"
+    },
+    {
+      "id": "0005-about",
+      "feature": "0005",
+      "run": "node tests/about.test.mjs"
     }
   ]
 }
