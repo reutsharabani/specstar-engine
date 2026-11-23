@@ -31,10 +31,11 @@ boot();
 async function boot() {
   bindEvents();
   await refresh();
-  show(views.includes(state.view) ? state.view : "pipeline");
+  await show(views.includes(state.view) ? state.view : "pipeline");
 }
 
 function bindEvents() {
+  if (new URLSearchParams(location.search).has("shot")) return;
   const source = new EventSource("/api/events");
   const pulse = document.getElementById("pulse");
   source.onopen = () => pulse.classList.remove("off");
@@ -48,7 +49,7 @@ function bindEvents() {
   }
 }
 
-function show(view) {
+async function show(view) {
   state.view = views.includes(view) ? view : "pipeline";
   history.replaceState(null, "", `#${state.view}`);
   for (const button of document.querySelectorAll(".nav button")) {
@@ -57,6 +58,7 @@ function show(view) {
   const [heading, sub] = titles[state.view];
   document.getElementById("topbar").innerHTML = `<div><h1>${heading}</h1><p>${sub}</p></div><div class="pills" id="pills"></div>`;
   renderPills();
+  if (state.view === "features") await ensureFeatureDiff();
   render();
 }
 
@@ -65,9 +67,21 @@ async function refresh() {
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || "overview failed");
   state.overview = body;
+  if (!state.picked && body.features?.length) {
+    state.selected = body.features.length - 1;
+    state.picked = true;
+  }
   renderPills();
   renderRail();
+  if (state.view === "features") await ensureFeatureDiff();
   if (state.view !== "compose") render();
+}
+
+async function ensureFeatureDiff() {
+  const feature = state.overview?.features?.[state.selected];
+  if (!feature?.landed || state.diffFor === feature.id) return;
+  state.diff = await loadDiff(`/api/features/${feature.id}/diff`);
+  state.diffFor = feature.id;
 }
 
 function renderPills() {
