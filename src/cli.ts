@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isAgentName, loadConfig, type RunnerKind } from "./config.js";
+import { renderLog, renderOnce, renderStatus, runInteractive } from "./dashboard.js";
 import { serve } from "./daemon.js";
 import { featureRef } from "./feature.js";
 import {
@@ -35,6 +36,7 @@ interface Flags {
   text?: string;
   file?: string;
   help: boolean;
+  once: boolean;
 }
 
 async function main(): Promise<void> {
@@ -73,13 +75,36 @@ async function main(): Promise<void> {
     }
     if (command === "status") {
       const runId = args[0];
-      if (runId) {
-        const run = await getRun(repo, runId);
-        emit(flags, run, formatRun(run));
+      if (flags.json) {
+        if (runId) {
+          emit(flags, await getRun(repo, runId), "");
+          return;
+        }
+        emit(flags, { runs: await listRuns(repo) }, "");
         return;
       }
-      const runs = await listRuns(repo);
-      emit(flags, { runs }, runs.length === 0 ? "no runs yet" : runs.map(formatRun).join("\n\n"));
+      if (runId) {
+        process.stdout.write(`${formatRun(await getRun(repo, runId))}\n`);
+        return;
+      }
+      process.stdout.write(`${await renderStatus(repo)}\n`);
+      return;
+    }
+    if (command === "log") {
+      if (flags.json) {
+        const { loadStudio } = await import("./studio.js");
+        emit(flags, await loadStudio(repo), "");
+        return;
+      }
+      process.stdout.write(`${await renderLog(repo)}\n`);
+      return;
+    }
+    if (command === "ui" || command === "dashboard") {
+      if (flags.once || !process.stdout.isTTY || !process.stdin.isTTY) {
+        process.stdout.write(`${await renderOnce(repo)}\n`);
+        return;
+      }
+      await runInteractive(repo);
       return;
     }
     if (command === "approve") {
@@ -231,6 +256,7 @@ function parseFlags(argv: string[]): Flags {
     force: false,
     start: true,
     help: false,
+    once: false,
   };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -239,6 +265,7 @@ function parseFlags(argv: string[]): Flags {
     else if (token === "--force") flags.force = true;
     else if (token === "--no-start") flags.start = false;
     else if (token === "--help" || token === "-h") flags.help = true;
+    else if (token === "--once") flags.once = true;
     else if (token === "--repo") flags.repo = argv[++i] ?? flags.repo;
     else if (token === "--port") flags.port = Number(argv[++i]);
     else if (token === "--title") flags.title = argv[++i];
@@ -272,6 +299,9 @@ Usage:
   specstar serve [--port 4310] [--repo dir]
   specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start]
   specstar status [run-id] [--json]
+  specstar log [--json]
+  specstar ui [--once]
+  specstar dashboard [--once]
   specstar approve [run-id]
   specstar agent set <agent> --model <model> [--runner scripted|claude|codex|opencode]
   specstar agent prompt <agent> [--text text | --file path]
@@ -283,7 +313,9 @@ Usage:
 
 Feature branches live at refs/specstar/feat/<id>.
 Spec PRs land on refs/specstar/suggest/<id>/<n> and target that feature branch.
-The daemon listens on http://127.0.0.1:4310 unless --port or config.toml says otherwise.
+The daemon listens on http://127.0.0.1:4310 and serves the studio UI.
+specstar ui is the full-screen terminal dashboard. --once prints one frame and exits.
+Non-interactive shells snapshot the dashboard instead of waiting for keys.
 Package root: ${packageRoot()}
 `;
 }

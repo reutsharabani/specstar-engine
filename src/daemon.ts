@@ -17,7 +17,8 @@ import {
   type RunState,
 } from "./pipeline.js";
 import { describeSandbox } from "./sandbox.js";
-import { SpecstarError } from "./util.js";
+import { loadStudio, previewFeature, specPrDiff, unifiedDiff } from "./studio.js";
+import { packageRoot, SpecstarError } from "./util.js";
 
 interface BusEvent {
   id: number;
@@ -87,6 +88,28 @@ async function route(
     sendJson(res, 200, { ok: true, service: "specstar", milestone: 1 });
     return;
   }
+  if (method === "GET" && path === "/api/overview") {
+    sendJson(res, 200, await loadStudio(repo));
+    return;
+  }
+  if (method === "GET" && path === "/api/features") {
+    const studio = await loadStudio(repo);
+    sendJson(res, 200, { features: studio.features, commits: studio.commits });
+    return;
+  }
+  if ((method === "POST" && path === "/api/features/preview") || (method === "POST" && path === "/api/features/assist")) {
+    const body = await readBody(req);
+    sendJson(res, 200, previewFeature({
+      title: body.title ? String(body.title) : undefined,
+      slug: body.slug ? String(body.slug) : undefined,
+      criteria: asStrings(body.criteria),
+      contract: asStrings(body.contract),
+      anchors: asStrings(body.anchors),
+      supersedes: asStrings(body.supersedes),
+      body: body.body ? String(body.body) : undefined,
+    }));
+    return;
+  }
   if (method === "GET" && path === "/api/events") {
     writeSse(req, res, recent, bus);
     return;
@@ -120,6 +143,13 @@ async function route(
   if (method === "POST" && path === "/api/shutdown") {
     sendJson(res, 200, { ok: true });
     setTimeout(() => process.exit(0), 20);
+    return;
+  }
+
+  const history = path.match(/^\/api\/agents\/([a-z]+)\/history$/);
+  if (history && method === "GET" && isAgentName(history[1])) {
+    const studio = await loadStudio(repo);
+    sendJson(res, 200, { agent: history[1], history: studio.promptHistory[history[1]] });
     return;
   }
 
@@ -169,6 +199,24 @@ async function route(
     return;
   }
 
+  const featureDiff = path.match(/^\/api\/features\/(\d{4})\/diff$/);
+  if (featureDiff && method === "GET") {
+    const studio = await loadStudio(repo);
+    const feature = studio.features.find((item) => item.id === featureDiff[1]);
+    if (!feature) throw new SpecstarError(`unknown feature ${featureDiff[1]}`, "feature_missing");
+    const diff = feature.landed ? await unifiedDiff(repo, feature.landed.sha) : "";
+    sendJson(res, 200, { feature, diff });
+    return;
+  }
+  const featureGet = path.match(/^\/api\/features\/(\d{4})$/);
+  if (featureGet && method === "GET") {
+    const studio = await loadStudio(repo);
+    const feature = studio.features.find((item) => item.id === featureGet[1]);
+    if (!feature) throw new SpecstarError(`unknown feature ${featureGet[1]}`, "feature_missing");
+    sendJson(res, 200, { feature });
+    return;
+  }
+
   const featureRun = path.match(/^\/api\/features\/(\d{4})\/run$/);
   if (featureRun && method === "POST") {
     const body = await readBody(req).catch(() => ({} as Record<string, unknown>));
@@ -189,6 +237,24 @@ async function route(
     return;
   }
 
+  const specDiff = path.match(/^\/api\/spec-prs\/(\d{4})\/(\d+)\/diff$/);
+  if (specDiff && method === "GET") {
+    const studio = await loadStudio(repo);
+    const record = studio.specPrs.find((item) => item.featureId === specDiff[1] && item.n === Number(specDiff[2]));
+    if (!record) throw new SpecstarError(`no spec PR ${specDiff[1]}/${specDiff[2]}`, "spec_pr_missing");
+    const diff = record.headSha ? await specPrDiff(repo, record.headSha) : "";
+    sendJson(res, 200, { specPr: record, diff });
+    return;
+  }
+  const specOne = path.match(/^\/api\/spec-prs\/(\d{4})\/(\d+)$/);
+  if (specOne && method === "GET") {
+    const studio = await loadStudio(repo);
+    const record = studio.specPrs.find((item) => item.featureId === specOne[1] && item.n === Number(specOne[2]));
+    if (!record) throw new SpecstarError(`no spec PR ${specOne[1]}/${specOne[2]}`, "spec_pr_missing");
+    sendJson(res, 200, { specPr: record });
+    return;
+  }
+
   const specMerge = path.match(/^\/api\/spec-prs\/(\d{4})\/(\d+)\/merge$/);
   if (specMerge && method === "POST") {
     const runs = await listRuns(repo);
@@ -203,6 +269,7 @@ async function route(
     return;
   }
 
+  if (method === "GET" && (await serveWeb(path, res))) return;
   sendJson(res, 404, { error: `no route ${method} ${path}` });
 }
 
@@ -246,6 +313,33 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   const parsed = JSON.parse(raw) as unknown;
   if (!parsed || typeof parsed !== "object") throw new SpecstarError("JSON body must be an object", "invalid_json");
   return parsed as Record<string, unknown>;
+}
+
+function asStrings(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.map(String);
+}
+
+const WEB_FILES: Record<string, string> = {
+  "/": "index.html",
+  "/index.html": "index.html",
+  "/studio.css": "studio.css",
+  "/studio.js": "studio.js",
+};
+
+async function serveWeb(path: string, res: ServerResponse): Promise<boolean> {
+  const name = WEB_FILES[path];
+  if (!name) return false;
+  const file = join(packageRoot(), "web", name);
+  const body = await readFile(file);
+  const type = name.endsWith(".css") ? "text/css" : name.endsWith(".js") ? "text/javascript" : "text/html; charset=utf-8";
+  res.writeHead(200, {
+    "Content-Type": type,
+    "Cache-Control": "no-cache",
+    "Content-Length": body.length,
+  });
+  res.end(body);
+  return true;
 }
 
 async function readSpecPrs(repo: string): Promise<unknown[]> {

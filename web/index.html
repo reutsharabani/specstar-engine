@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Specstar</title>
+  <link rel="stylesheet" href="/studio.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <p class="brand-name">Specstar</p>
+          <p class="brand-sub">Feature studio</p>
+        </div>
+      </div>
+      <nav class="nav" id="nav" aria-label="Studio">
+        <button data-view="pipeline" class="active">Pipeline</button>
+        <button data-view="features">Features</button>
+        <button data-view="compose">Composer</button>
+        <button data-view="approvals">Approvals</button>
+        <button data-view="agents">Agents</button>
+        <button data-view="sandbox">Sandbox</button>
+      </nav>
+      <div class="rail-meta" id="rail-meta"></div>
+    </aside>
+    <div class="stage">
+      <header class="topbar" id="topbar"></header>
+      <main id="view" class="view"></main>
+    </div>
+    <aside class="live" aria-label="Live events">
+      <div class="live-head">
+        <span class="pulse" id="pulse"></span>
+        <h2>Live</h2>
+      </div>
+      <ol id="events"></ol>
+    </aside>
+  </div>
+  <script src="/studio.js"></script>
+</body>
+</html>

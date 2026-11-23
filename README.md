@@ -36,6 +36,26 @@ Verifier-Result: pass
 
 A failing run opens `refs/specstar/suggest/<id>/<n>` whose parent is the feature branch. `approve` merges that suggestion back onto `refs/specstar/feat/<id>` and starts the next cycle. Set `auto_merge_max_risk` to `low`, `medium`, or `high` to merge suggestions at or below that risk automatically, up to `max_auto_rounds`. The default is `none` (always manual).
 
+## Web studio
+
+`specstar serve` is the studio, not only an API. Open [http://127.0.0.1:4310](http://127.0.0.1:4310) for the pipeline board, feature timeline, composer, spec-PR approvals, agent prompt editor, and sandbox inspector. The page is served by the daemon. It does not load a CDN. Live runs arrive on `GET /api/events`.
+
+```bash
+node dist/cli.js serve
+# http://127.0.0.1:4310
+```
+
+## Terminal studio
+
+```bash
+node dist/cli.js status
+node dist/cli.js log
+node dist/cli.js ui
+node dist/cli.js dashboard --once
+```
+
+`status` draws the four-stage pipeline, the feature stream, open spec PRs, the agent table, and the sandbox mode. `log` is the provenance timeline: each feature, its supersedes list, and the land trailers. `ui` (alias `dashboard`) is a full-screen view. Keys: `1`–`5` or `h`/`l` to switch Pipeline, Features, Spec PRs, Agents, and Sandbox; `j`/`k` to select; `q` to quit. `--once`, a pipe, or `NO_COLOR=1` prints a single frame and exits.
+
 Leave the daemon up and drive the same flow over HTTP:
 
 ```bash
