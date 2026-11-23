@@ -1,0 +1,31 @@
+# Specstar repository configuration.
+# Edit prompts with `specstar agent prompt` so each change is its own Git commit.
+# auto_merge_max_risk = "none" keeps spec PRs manual.
+
+port = 4310
+base_branch = "main"
+sandbox = "auto"
+auto_approve_plans = false
+auto_merge_max_risk = "none"
+max_auto_rounds = 3
+test_timeout_ms = 600000
+
+[agents.sanity]
+model = "scripted-deterministic"
+runner = "scripted"
+prompt = ".specstar/prompts/sanity.md"
+
+[agents.implementor]
+model = "scripted-deterministic"
+runner = "scripted"
+prompt = ".specstar/prompts/implementor.md"
+
+[agents.tester]
+model = "scripted-deterministic"
+runner = "scripted"
+prompt = ".specstar/prompts/tester.md"
+
+[agents.verifier]
+model = "scripted-deterministic"
+runner = "scripted"
+prompt = ".specstar/prompts/verifier.md"
