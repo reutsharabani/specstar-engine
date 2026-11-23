@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "runtime": "node",
+  "cases": [
+    {
+      "id": "m1-suite",
+      "feature": "0001",
+      "run": "npm install --no-audit --no-fund && npm test"
+    }
+  ]
+}

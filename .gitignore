@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.specstar/work/
+.specstar/runs/
+.specstar/spec-prs/
+.specstar/lock
+*.log
+.DS_Store

@@ -1,0 +1,983 @@
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { blindClone, type BlindClone } from "./blind.js";
+import {
+  AGENT_NAMES,
+  defaultConfig,
+  isAgentName,
+  loadConfig,
+  saveConfig,
+  type AgentName,
+  type Config,
+  type Risk,
+  type RunnerKind,
+} from "./config.js";
+import { checkFeatureContract, overlayFrontmatter } from "./frontmatter.js";
+import {
+  commitFileOnRef,
+  compareAnchors,
+  createFeature,
+  featureRef,
+  loadFeature,
+  type AnchorReport,
+  type FeatureDoc,
+} from "./feature.js";
+import {
+  branchName,
+  commitAll,
+  commitPaths,
+  ensureIdentity,
+  git,
+  hasGit,
+  headSha,
+  listRefs,
+  porcelain,
+  promptsCommit,
+  remoteList,
+  showRefs,
+  updateRef,
+} from "./git.js";
+import { runBlackboxSuite, type SuiteResult } from "./manifest.js";
+import {
+  checkImplementorPaths,
+  checkSupersedes,
+  checkTesterPaths,
+  ownershipError,
+  pathsFromNameStatus,
+} from "./ownership.js";
+import { DEFAULT_PROMPTS } from "./prompts.js";
+import { composePrompt, createRunner, type AgentResult, type PhaseName } from "./runners.js";
+import { createSandbox, dockerAvailable, type Sandbox } from "./sandbox.js";
+import { nowIso, shortId, SpecstarError, writeJson } from "./util.js";
+
+export interface CloneRecord {
+  agent: string;
+  phase: string;
+  round: number;
+  path: string;
+  cloneCommand: string[];
+  base: string;
+  head: string;
+  remotes: string[];
+  refs: string[];
+  sandboxMode: "docker" | "local";
+  sandboxPort: number;
+  echoedPort?: string;
+  fallbackReason?: string;
+}
+
+export interface SpecPrRecord {
+  featureId: string;
+  n: number;
+  risk: Risk;
+  target: string;
+  head: string;
+  baseSha: string;
+  headSha: string;
+  state: "open" | "merged";
+  summary: string;
+  round: number;
+}
+
+export interface RunEvent {
+  id: number;
+  type: string;
+  ts: string;
+  data: unknown;
+}
+
+export interface RunState {
+  id: string;
+  featureId: string;
+  slug: string;
+  title: string;
+  featurePath: string;
+  round: number;
+  revision: number;
+  stage:
+    | "need_sanity"
+    | "need_plan"
+    | "need_approval"
+    | "need_execute"
+    | "need_verify"
+    | "need_spec_merge"
+    | "done"
+    | "failed";
+  status: "running" | "waiting" | "landed" | "failed";
+  anchorMismatch: AnchorReport | null;
+  clones: CloneRecord[];
+  specPrs: SpecPrRecord[];
+  autoMerges: number;
+  models: Record<AgentName, string>;
+  runners: Record<AgentName, RunnerKind>;
+  promptsCommit: string;
+  implRef?: string;
+  testRef?: string;
+  verifyRef?: string;
+  mergeCommit?: string;
+  error?: { code: string; message: string; paths?: string[] };
+  testRuns: Array<{ round: number; ok: boolean; output: string }>;
+  events: RunEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type Emit = (type: string, data: unknown) => void;
+
+const RISK_RANK: Record<"none" | Risk, number> = { none: 0, low: 1, medium: 2, high: 3 };
+
+export async function initRepo(repo: string, opts: { force?: boolean } = {}): Promise<{ commit: string; created: boolean }> {
+  await mkdir(repo, { recursive: true });
+  await mkdir(join(repo, ".specstar"), { recursive: true });
+  if (!(await hasGit(repo))) {
+    await git(repo, ["init", "-b", "main"]);
+  }
+  const current = await branchName(repo);
+  if (!current || current === "HEAD") {
+    await git(repo, ["checkout", "-B", "main"]);
+  }
+  await ensureIdentity(repo);
+  const existing = await promptsCommit(repo);
+  if (existing && !opts.force) {
+    return { commit: existing, created: false };
+  }
+  const config = defaultConfig();
+  await saveConfig(repo, config);
+  await mkdir(join(repo, ".specstar", "prompts"), { recursive: true });
+  for (const name of AGENT_NAMES) {
+    await writeFile(join(repo, ".specstar", "prompts", `${name}.md`), DEFAULT_PROMPTS[name]);
+  }
+  await ensureGitignore(repo);
+  const commit = await commitPaths(
+    repo,
+    [".specstar/config.toml", ".gitignore", ...AGENT_NAMES.map((name) => `.specstar/prompts/${name}.md`)],
+    "specstar: initialize prompts and config\n",
+  );
+  return { commit, created: true };
+}
+
+export async function setAgent(
+  repo: string,
+  name: string,
+  patch: { model?: string; runner?: RunnerKind },
+): Promise<{ commit: string }> {
+  if (!isAgentName(name)) throw new SpecstarError(`unknown agent '${name}'`, "unknown_agent");
+  const config = await loadConfig(repo);
+  if (patch.model) config.agents[name].model = patch.model;
+  if (patch.runner) {
+    if (!["scripted", "claude", "codex", "opencode"].includes(patch.runner)) {
+      throw new SpecstarError(`unknown runner '${patch.runner}'`, "invalid_config");
+    }
+    config.agents[name].runner = patch.runner;
+  }
+  await saveConfig(repo, config);
+  const commit = await commitPaths(
+    repo,
+    [".specstar/config.toml"],
+    `specstar: configure ${name} agent\n\nAgent: ${name}\nRunner: ${config.agents[name].runner}\nModel: ${config.agents[name].model}\n`,
+  );
+  return { commit };
+}
+
+export async function setPrompt(repo: string, name: string, content: string): Promise<{ commit: string }> {
+  if (!isAgentName(name)) throw new SpecstarError(`unknown agent '${name}'`, "unknown_agent");
+  const config = await loadConfig(repo);
+  const relative = config.agents[name].prompt;
+  await mkdir(join(repo, relative, ".."), { recursive: true });
+  await writeFile(join(repo, relative), content.endsWith("\n") ? content : `${content}\n`);
+  const commit = await commitPaths(
+    repo,
+    [relative],
+    `specstar: update ${name} prompt\n\nAgent: ${name}\n`,
+  );
+  return { commit };
+}
+
+export async function readPrompt(repo: string, name: string): Promise<string> {
+  if (!isAgentName(name)) throw new SpecstarError(`unknown agent '${name}'`, "unknown_agent");
+  const config = await loadConfig(repo);
+  return readFile(join(repo, config.agents[name].prompt), "utf8");
+}
+
+const inflight = new Map<string, Promise<RunState>>();
+
+export async function launchFeature(
+  repo: string,
+  featureId: string,
+  opts: { wait: boolean; emit?: Emit },
+): Promise<RunState> {
+  const run = await withLock(repo, async () => {
+    const config = await loadConfig(repo);
+    const feature = await loadFeature(repo, featureId);
+    const prompts = await promptsCommit(repo);
+    if (!prompts) throw new SpecstarError("prompts are not committed", "prompts_missing");
+    const created = newRun(feature, config, prompts);
+    await saveRun(repo, created);
+    emitEvent(created, "run.started", { featureId, round: created.round }, opts.emit);
+    return created;
+  });
+  const work = track(run.id, withLock(repo, () => advance(repo, run, opts.emit)));
+  if (opts.wait) return work;
+  void work.catch(async (error) => {
+    run.status = "failed";
+    run.stage = "failed";
+    run.error = errorShape(error);
+    await saveRun(repo, run);
+  });
+  return structuredClone(run);
+}
+
+export async function approveRun(repo: string, runId: string | undefined, emit?: Emit): Promise<RunState> {
+  const hinted = runId ? await readRun(repo, runId) : await resolveRun(repo, undefined);
+  const pending = inflight.get(hinted.id);
+  if (pending) await pending;
+  return withLock(repo, async () => {
+    const run = await resolveRun(repo, runId ?? hinted.id);
+    if (run.stage === "need_approval") {
+      emitEvent(run, "run.approved", { gate: "plan", round: run.round }, emit);
+      run.stage = "need_execute";
+      await saveRun(repo, run);
+      return advance(repo, run, emit);
+    }
+    if (run.stage === "need_spec_merge") {
+      const open = [...run.specPrs].reverse().find((item) => item.state === "open");
+      if (!open) throw new SpecstarError("no open spec PR to merge", "spec_pr_missing");
+      await mergeSpecPr(repo, run, open, emit);
+      run.round += 1;
+      run.stage = "need_sanity";
+      run.anchorMismatch = null;
+      await saveRun(repo, run);
+      return advance(repo, run, emit);
+    }
+    throw new SpecstarError(`run ${run.id} is ${run.status} (${run.stage}) and has nothing to approve`, "not_waiting");
+  });
+}
+
+function track(runId: string, promise: Promise<RunState>): Promise<RunState> {
+  inflight.set(runId, promise);
+  const wrapped = promise.finally(() => {
+    if (inflight.get(runId) === wrapped) inflight.delete(runId);
+  });
+  inflight.set(runId, wrapped);
+  return wrapped;
+}
+
+export async function getRun(repo: string, runId: string): Promise<RunState> {
+  return readRun(repo, runId);
+}
+
+export async function listRuns(repo: string): Promise<RunState[]> {
+  const dir = join(repo, ".specstar", "runs");
+  let names: string[] = [];
+  try {
+    names = (await readdir(dir)).filter((name) => name.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const runs = await Promise.all(names.map((name) => readRun(repo, name.replace(/\.json$/, ""))));
+  return runs.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+}
+
+export { createFeature, loadFeature };
+
+async function advance(repo: string, run: RunState, emit?: Emit): Promise<RunState> {
+  try {
+    while (true) {
+      run.status = "running";
+      await saveRun(repo, run);
+      if (run.stage === "need_sanity") {
+        const ok = await doSanity(repo, run, emit);
+        if (!ok) return run;
+        run.stage = "need_plan";
+        continue;
+      }
+      if (run.stage === "need_plan") {
+        await doPlan(repo, run, emit);
+        run.stage = "need_approval";
+        await saveRun(repo, run);
+        const config = await loadConfig(repo);
+        emitEvent(
+          run,
+          "run.waiting",
+          { gate: "plan", round: run.round, anchorMismatch: run.anchorMismatch },
+          emit,
+        );
+        if (config.autoApprovePlans) {
+          emitEvent(run, "run.approved", { gate: "plan", round: run.round, auto: true }, emit);
+          run.stage = "need_execute";
+          continue;
+        }
+        run.status = "waiting";
+        await saveRun(repo, run);
+        return run;
+      }
+      if (run.stage === "need_execute") {
+        const ok = await doExecute(repo, run, emit);
+        if (!ok) return run;
+        run.stage = "need_verify";
+        continue;
+      }
+      if (run.stage === "need_verify") {
+        const passed = await doVerify(repo, run, emit);
+        if (passed) return run;
+        if ((run.stage as RunState["stage"]) === "failed") return run;
+        const opened = run.specPrs[run.specPrs.length - 1];
+        const config = await loadConfig(repo);
+        if (opened && canAutoMerge(config, run, opened.risk)) {
+          await mergeSpecPr(repo, run, opened, emit);
+          run.autoMerges += 1;
+          run.round += 1;
+          run.stage = "need_sanity";
+          run.anchorMismatch = null;
+          await saveRun(repo, run);
+          continue;
+        }
+        run.stage = "need_spec_merge";
+        run.status = "waiting";
+        emitEvent(run, "run.waiting", { gate: "spec", round: run.round, specPr: opened }, emit);
+        await saveRun(repo, run);
+        return run;
+      }
+      return run;
+    }
+  } catch (error) {
+    run.status = "failed";
+    run.stage = "failed";
+    run.error = errorShape(error);
+    emitEvent(run, "run.failed", run.error, emit);
+    await saveRun(repo, run);
+    return run;
+  }
+}
+
+async function doSanity(repo: string, run: RunState, emit?: Emit): Promise<boolean> {
+  emitEvent(run, "run.phase", { phase: "sanity", status: "started", round: run.round }, emit);
+  const feature = await loadFeature(repo, run.featureId);
+  run.revision = feature.revision;
+  const structural = checkFeatureContract(feature.markdown);
+  const agent = await runAgent(repo, run, "sanity", "sanity", emit);
+  if (!structural.ok || !agent.result.ok) {
+    const reasons = [
+      ...structural.reasons,
+      ...(!agent.result.ok && agent.result.summary ? [agent.result.summary] : []),
+    ];
+    run.status = "failed";
+    run.stage = "failed";
+    run.error = {
+      code: "sanity_failed",
+      message: `sanity check failed for feature ${feature.id}: ${reasons.join("; ")}`,
+    };
+    emitEvent(run, "run.failed", run.error, emit);
+    await saveRun(repo, run);
+    return false;
+  }
+  emitEvent(run, "run.phase", { phase: "sanity", status: "passed", round: run.round }, emit);
+  await saveRun(repo, run);
+  return true;
+}
+
+async function doPlan(repo: string, run: RunState, emit?: Emit): Promise<void> {
+  emitEvent(run, "run.phase", { phase: "plan", status: "started", round: run.round }, emit);
+  const [implementorPort, testerPort] = [await allocatePort(), await allocatePort()];
+  const [implementor, tester] = await Promise.all([
+    runAgent(repo, run, "implementor", "plan", emit, implementorPort),
+    runAgent(repo, run, "tester", "plan", emit, testerPort),
+  ]);
+  const feature = await loadFeature(repo, run.featureId);
+  run.anchorMismatch = compareAnchors(feature.markdown, implementor.result.anchors, tester.result.anchors);
+  emitEvent(run, "anchor.report", run.anchorMismatch, emit);
+  emitEvent(run, "run.phase", { phase: "plan", status: "finished", round: run.round }, emit);
+  await saveRun(repo, run);
+}
+
+async function doExecute(repo: string, run: RunState, emit?: Emit): Promise<boolean> {
+  emitEvent(run, "run.phase", { phase: "execute", status: "started", round: run.round }, emit);
+  const feature = await loadFeature(repo, run.featureId);
+  const [implementorPort, testerPort] = [await allocatePort(), await allocatePort()];
+  const [implementor, tester] = await Promise.all([
+    runAgent(repo, run, "implementor", "execute", emit, implementorPort),
+    runAgent(repo, run, "tester", "execute", emit, testerPort),
+  ]);
+  const implOk = await acceptAgentCommit(repo, run, feature, "implementor", implementor.clone, emit);
+  if (!implOk) return false;
+  const testOk = await acceptAgentCommit(repo, run, feature, "tester", tester.clone, emit);
+  if (!testOk) return false;
+  emitEvent(run, "run.phase", { phase: "execute", status: "accepted", round: run.round }, emit);
+  await saveRun(repo, run);
+  return true;
+}
+
+async function acceptAgentCommit(
+  repo: string,
+  run: RunState,
+  feature: FeatureDoc,
+  agent: "implementor" | "tester",
+  clone: CloneRecord,
+  emit?: Emit,
+): Promise<boolean> {
+  if (clone.head === clone.base) {
+    return failRun(repo, run, {
+      code: "agent_empty",
+      message: `${agent} produced no commits for feature ${feature.id}`,
+    }, emit);
+  }
+  const statuses = (await git(clone.path, ["diff", "--name-status", clone.base, clone.head])).stdout
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+  const paths = pathsFromNameStatus(statuses);
+  const violations =
+    agent === "implementor" ? checkImplementorPaths(paths) : checkTesterPaths(paths);
+  if (agent === "tester" && violations.length === 0) {
+    violations.push(
+      ...(await checkSupersedes({
+        repo: clone.path,
+        baseSha: clone.base,
+        headSha: clone.head,
+        statuses,
+        featureId: feature.id,
+        supersedes: feature.supersedes,
+      })),
+    );
+  }
+  if (violations.length > 0) {
+    const error = ownershipError(agent, violations);
+    return failRun(repo, run, {
+      code: error.code,
+      message: error.message,
+      paths: violations.map((item) => item.path),
+    }, emit);
+  }
+  const ref =
+    agent === "implementor"
+      ? `refs/specstar/impl/${feature.id}/${run.round}`
+      : `refs/specstar/test/${feature.id}/${run.round}`;
+  await git(repo, ["fetch", "--no-tags", clone.path, `HEAD:${ref}`]);
+  if (agent === "implementor") run.implRef = ref;
+  else run.testRef = ref;
+  await saveRun(repo, run);
+  return true;
+}
+
+async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boolean> {
+  emitEvent(run, "run.phase", { phase: "verify", status: "started", round: run.round }, emit);
+  if (!run.implRef || !run.testRef) {
+    return failRun(repo, run, { code: "verify_missing_refs", message: "implementor or tester ref is missing" });
+  }
+  const config = await loadConfig(repo);
+  const feature = await loadFeature(repo, run.featureId);
+  run.revision = feature.revision;
+  const dest = join(repo, ".specstar", "work", run.id, `verify-r${run.round}`);
+  const cloned = await blindClone(repo, dest, config.baseBranch);
+  const port = await allocatePort();
+  const selection = await selectSandbox(config);
+  emitEvent(run, "sandbox.selected", { agent: "verifier", phase: "verify", ...selection, port }, emit);
+  await git(dest, ["fetch", "--no-tags", repo, `${run.implRef}:${run.implRef}`]);
+  await git(dest, ["fetch", "--no-tags", repo, `${run.testRef}:${run.testRef}`]);
+  const implMerge = await git(dest, ["merge", "--no-ff", "--no-edit", "-m", `specstar: merge implementor ${feature.id}`, run.implRef], {
+    allowFail: true,
+  });
+  if (implMerge.code !== 0) {
+    await git(dest, ["merge", "--abort"], { allowFail: true });
+    return failRun(repo, run, {
+      code: "branch_overlap",
+      message: `implementor branch did not merge cleanly: ${implMerge.stderr.trim()}`,
+    });
+  }
+  const testMerge = await git(dest, ["merge", "--no-ff", "--no-edit", "-m", `specstar: merge tester ${feature.id}`, run.testRef], {
+    allowFail: true,
+  });
+  if (testMerge.code !== 0) {
+    await git(dest, ["merge", "--abort"], { allowFail: true });
+    return failRun(repo, run, {
+      code: "branch_overlap",
+      message: `tester branch did not merge cleanly: ${testMerge.stderr.trim()}`,
+    });
+  }
+  await mkdir(join(dest, "features"), { recursive: true });
+  await writeFile(join(dest, feature.path), feature.markdown);
+  await git(dest, ["add", "--", feature.path]);
+  const staged = await git(dest, ["status", "--porcelain", "--", feature.path]);
+  if (staged.stdout.trim()) {
+    await git(dest, ["commit", "-m", `specstar: include feature ${feature.id}\n\nFeature: ${feature.id}\n`]);
+  }
+  const candidate = (await headSha(dest))!;
+  const suite = await runBlackboxSuite(dest, config.testTimeoutMs);
+  run.testRuns.push({ round: run.round, ok: suite.ok, output: suite.output.slice(0, 8000) });
+  const cloneRecord = await rememberClone(run, {
+    agent: "verifier",
+    phase: "verify",
+    round: run.round,
+    cloned,
+    head: candidate,
+    sandboxMode: selection.mode,
+    sandboxPort: port,
+    fallbackReason: selection.fallbackReason,
+  });
+  if (suite.ok) {
+    const sandbox = await createSandbox({
+      mode: selection.mode,
+      port,
+      cloneDir: dest,
+      dockerAvailable: selection.dockerAvailable,
+      fallbackReason: selection.fallbackReason,
+    });
+    const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
+    cloneRecord.echoedPort = verdict.sandboxPort;
+    if (verdict.sandboxPort && verdict.sandboxPort !== String(port)) {
+      throw new SpecstarError(
+        `sandbox port mismatch for verifier: injected ${port}, process saw ${verdict.sandboxPort}`,
+        "sandbox_port",
+      );
+    }
+    const verifyRef = `refs/specstar/verify/${feature.id}/${run.round}`;
+    await git(repo, ["fetch", "--no-tags", dest, `${candidate}:${verifyRef}`]);
+    run.verifyRef = verifyRef;
+    cloneRecord.head = candidate;
+    await land(repo, run, feature, verifyRef, emit);
+    return true;
+  }
+
+  const sandbox = await createSandbox({
+    mode: selection.mode,
+    port,
+    cloneDir: dest,
+    dockerAvailable: selection.dockerAvailable,
+    fallbackReason: selection.fallbackReason,
+  });
+  const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
+  cloneRecord.echoedPort = verdict.sandboxPort;
+  const risk = verdict.risk ?? "high";
+  const suggestion =
+    verdict.specSuggestion ??
+    `${feature.markdown.trim()}\n\n## Verifier notes\n\n${suite.output.slice(0, 2000)}\n`;
+  await openSpecPr(repo, run, feature, risk, suggestion, verdict.summary || suite.output.slice(0, 500), emit);
+  return false;
+}
+
+async function land(
+  repo: string,
+  run: RunState,
+  feature: FeatureDoc,
+  verifyRef: string,
+  emit?: Emit,
+): Promise<void> {
+  const config = await loadConfig(repo);
+  const branch = await branchName(repo);
+  if (branch !== config.baseBranch) {
+    throw new SpecstarError(
+      `refusing to land onto '${branch}'. Checkout ${config.baseBranch} with a clean worktree.`,
+      "dirty_base",
+    );
+  }
+  const dirty = await porcelain(repo);
+  if (dirty.trim()) {
+    throw new SpecstarError("working tree is dirty; refusing to land the feature", "dirty_base");
+  }
+  const prompts = (await promptsCommit(repo)) ?? run.promptsCommit;
+  const message = [
+    `specstar: land ${feature.id} ${feature.slug}`,
+    "",
+    `Feature: ${feature.id}`,
+    `Feature-Revision: ${feature.revision}`,
+    `Prompts-Commit: ${prompts}`,
+    `Specstar-Run: ${run.id}`,
+    `Implementor-Model: ${run.models.implementor}`,
+    `Tester-Model: ${run.models.tester}`,
+    `Verifier-Result: pass`,
+    "",
+  ].join("\n");
+  await git(repo, ["merge", "--no-ff", "--no-edit", "-m", message, verifyRef]);
+  run.mergeCommit = (await headSha(repo)) ?? undefined;
+  run.promptsCommit = prompts;
+  run.status = "landed";
+  run.stage = "done";
+  emitEvent(run, "run.landed", { mergeCommit: run.mergeCommit, featureId: feature.id, revision: feature.revision }, emit);
+  await saveRun(repo, run);
+}
+
+async function openSpecPr(
+  repo: string,
+  run: RunState,
+  feature: FeatureDoc,
+  risk: Risk,
+  suggestion: string,
+  summary: string,
+  emit?: Emit,
+): Promise<void> {
+  const rewritten = overlayFrontmatter(suggestion, {
+    id: feature.id,
+    slug: feature.slug,
+    title: feature.title,
+    revision: feature.revision + 1,
+    supersedes: feature.supersedes,
+  });
+  const check = checkFeatureContract(rewritten);
+  if (!check.ok) {
+    throw new SpecstarError(
+      `verifier spec suggestion is not a valid feature: ${check.reasons.join("; ")}`,
+      "invalid_spec_suggestion",
+    );
+  }
+  const existing = await listRefs(repo, `refs/specstar/suggest/${feature.id}`);
+  const n = existing.length + 1;
+  const head = `refs/specstar/suggest/${feature.id}/${n}`;
+  const headSha = await commitFileOnRef(
+    repo,
+    head,
+    feature.sha,
+    feature.path,
+    rewritten,
+    [
+      `specstar: suggest revision ${feature.revision + 1} for feature ${feature.id}`,
+      "",
+      `Risk: ${risk}`,
+      `Spec-PR: ${n}`,
+      `Target: ${feature.ref}`,
+      "",
+    ].join("\n"),
+  );
+  const record: SpecPrRecord = {
+    featureId: feature.id,
+    n,
+    risk,
+    target: feature.ref,
+    head,
+    baseSha: feature.sha,
+    headSha,
+    state: "open",
+    summary: summary.slice(0, 2000),
+    round: run.round,
+  };
+  run.specPrs.push(record);
+  await writeJson(specPrPath(repo, feature.id, n), record);
+  emitEvent(run, "spec-pr.opened", record, emit);
+  await saveRun(repo, run);
+}
+
+async function mergeSpecPr(repo: string, run: RunState, record: SpecPrRecord, emit?: Emit): Promise<void> {
+  const parent = (await git(repo, ["rev-parse", `${record.headSha}^`])).stdout.trim();
+  if (parent !== record.baseSha) {
+    throw new SpecstarError(
+      `spec PR ${record.head} is not based on ${record.target} (${record.baseSha})`,
+      "spec_pr_base",
+    );
+  }
+  await updateRef(repo, record.target, record.headSha);
+  record.state = "merged";
+  await writeJson(specPrPath(repo, record.featureId, record.n), record);
+  const feature = await loadFeature(repo, record.featureId);
+  run.revision = feature.revision;
+  emitEvent(run, "spec-pr.merged", { ...record, revision: feature.revision }, emit);
+  await saveRun(repo, run);
+}
+
+async function runAgent(
+  repo: string,
+  run: RunState,
+  agent: AgentName,
+  phase: PhaseName,
+  emit?: Emit,
+  port?: number,
+): Promise<{ result: AgentResult; clone: CloneRecord }> {
+  const config = await loadConfig(repo);
+  const feature = await loadFeature(repo, run.featureId);
+  const dest = join(repo, ".specstar", "work", run.id, `${phase}-${agent}-r${run.round}`);
+  const cloned = await blindClone(repo, dest, config.baseBranch);
+  const chosenPort = port ?? (await allocatePort());
+  const selection = await selectSandbox(config);
+  emitEvent(
+    run,
+    "sandbox.selected",
+    { agent, phase, round: run.round, ...selection, port: chosenPort },
+    emit,
+  );
+  const sandbox = await createSandbox({
+    mode: selection.mode,
+    port: chosenPort,
+    cloneDir: dest,
+    dockerAvailable: selection.dockerAvailable,
+    fallbackReason: selection.fallbackReason,
+  });
+  const result = await runPreparedAgent(repo, run, feature, agent, phase, sandbox);
+  if (phase === "execute") {
+    await commitAll(dest, `specstar: ${agent} workspace for ${feature.id}`);
+  }
+  if (result.sandboxPort && result.sandboxPort !== String(chosenPort)) {
+    throw new SpecstarError(
+      `sandbox port mismatch for ${agent}: injected ${chosenPort}, process saw ${result.sandboxPort}`,
+      "sandbox_port",
+    );
+  }
+  const clone = await rememberClone(run, {
+    agent,
+    phase,
+    round: run.round,
+    cloned,
+    head: (await headSha(dest)) ?? cloned.base,
+    sandboxMode: selection.mode,
+    sandboxPort: chosenPort,
+    echoedPort: result.sandboxPort,
+    fallbackReason: selection.fallbackReason,
+  });
+  await saveRun(repo, run);
+  return { result, clone };
+}
+
+async function runPreparedAgent(
+  repo: string,
+  run: RunState,
+  feature: FeatureDoc,
+  agent: AgentName,
+  phase: PhaseName,
+  sandbox: Sandbox,
+  suite?: SuiteResult,
+): Promise<AgentResult> {
+  const config = await loadConfig(repo);
+  const prompt = await readFile(join(repo, config.agents[agent].prompt), "utf8");
+  const request = {
+    agent,
+    phase,
+    model: config.agents[agent].model,
+    runner: config.agents[agent].runner,
+    prompt,
+    featureId: feature.id,
+    featureMarkdown: feature.markdown,
+    round: run.round,
+    testOutput: suite?.output,
+  };
+  const taskDir = join(sandbox.cloneDir, ".specstar", "task");
+  await mkdir(taskDir, { recursive: true });
+  await writeFile(join(taskDir, "feature.md"), feature.markdown);
+  await writeFile(join(taskDir, "prompt.md"), composePrompt(request, sandbox.port));
+  const runner = createRunner(config.agents[agent].runner);
+  return runner.run(request, sandbox);
+}
+
+async function rememberClone(
+  run: RunState,
+  input: {
+    agent: string;
+    phase: string;
+    round: number;
+    cloned: BlindClone;
+    head: string;
+    sandboxMode: "docker" | "local";
+    sandboxPort: number;
+    echoedPort?: string;
+    fallbackReason?: string;
+  },
+): Promise<CloneRecord> {
+  const record: CloneRecord = {
+    agent: input.agent,
+    phase: input.phase,
+    round: input.round,
+    path: input.cloned.path,
+    cloneCommand: input.cloned.command,
+    base: input.cloned.base,
+    head: input.head,
+    remotes: await remoteList(input.cloned.path),
+    refs: await showRefs(input.cloned.path),
+    sandboxMode: input.sandboxMode,
+    sandboxPort: input.sandboxPort,
+    echoedPort: input.echoedPort,
+    fallbackReason: input.fallbackReason,
+  };
+  run.clones.push(record);
+  return record;
+}
+
+async function selectSandbox(config: Config): Promise<{
+  mode: "docker" | "local";
+  dockerAvailable: boolean;
+  fallbackReason?: string;
+}> {
+  const available = await dockerAvailable();
+  if (config.sandbox === "docker") {
+    if (!available) {
+      throw new SpecstarError("Docker sandbox was requested but the Docker daemon is unavailable", "docker_unavailable");
+    }
+    return { mode: "docker", dockerAvailable: true };
+  }
+  if (config.sandbox === "local") return { mode: "local", dockerAvailable: available };
+  if (available) return { mode: "docker", dockerAvailable: true };
+  return {
+    mode: "local",
+    dockerAvailable: false,
+    fallbackReason: "Docker daemon unavailable; using the local sandbox.",
+  };
+}
+
+function canAutoMerge(config: Config, run: RunState, risk: Risk): boolean {
+  if (run.autoMerges >= config.maxAutoRounds) return false;
+  return RISK_RANK[risk] <= RISK_RANK[config.autoMergeMaxRisk];
+}
+
+function newRun(feature: FeatureDoc, config: Config, prompts: string): RunState {
+  const models = {} as RunState["models"];
+  const runners = {} as RunState["runners"];
+  for (const name of AGENT_NAMES) {
+    models[name] = config.agents[name].model;
+    runners[name] = config.agents[name].runner;
+  }
+  return {
+    id: `run_${feature.id}_r1_${shortId()}`,
+    featureId: feature.id,
+    slug: feature.slug,
+    title: feature.title,
+    featurePath: feature.path,
+    round: 1,
+    revision: feature.revision,
+    stage: "need_sanity",
+    status: "running",
+    anchorMismatch: null,
+    clones: [],
+    specPrs: [],
+    autoMerges: 0,
+    models,
+    runners,
+    promptsCommit: prompts,
+    testRuns: [],
+    events: [],
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+}
+
+async function failRun(
+  repo: string,
+  run: RunState,
+  error: { code: string; message: string; paths?: string[] },
+  emit?: Emit,
+): Promise<false> {
+  run.status = "failed";
+  run.stage = "failed";
+  run.error = error;
+  emitEvent(run, "run.failed", error, emit);
+  await saveRun(repo, run);
+  return false;
+}
+
+function emitEvent(run: RunState, type: string, data: unknown, emit?: Emit): void {
+  const event: RunEvent = { id: run.events.length + 1, type, ts: nowIso(), data };
+  run.events.push(event);
+  emit?.(type, { runId: run.id, ...asRecord(data), id: event.id });
+}
+
+function asRecord(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== "object") return { value: data };
+  return data as Record<string, unknown>;
+}
+
+function errorShape(error: unknown): { code: string; message: string; paths?: string[] } {
+  if (error instanceof SpecstarError) {
+    const paths = Array.isArray((error.details as { paths?: string[] } | undefined)?.paths)
+      ? (error.details as { paths: string[] }).paths
+      : undefined;
+    return { code: error.code, message: error.message, paths };
+  }
+  return { code: "failed", message: error instanceof Error ? error.message : String(error) };
+}
+
+const saveQueues = new Map<string, Promise<void>>();
+
+async function saveRun(repo: string, run: RunState): Promise<void> {
+  const key = `${repo}\0${run.id}`;
+  const previous = saveQueues.get(key) ?? Promise.resolve();
+  const job = previous.then(async () => {
+    run.updatedAt = nowIso();
+    await writeJson(join(repo, ".specstar", "runs", `${run.id}.json`), run);
+  });
+  saveQueues.set(
+    key,
+    job.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return job;
+}
+
+async function readRun(repo: string, runId: string): Promise<RunState> {
+  try {
+    const raw = await readFile(join(repo, ".specstar", "runs", `${runId}.json`), "utf8");
+    return JSON.parse(raw) as RunState;
+  } catch {
+    throw new SpecstarError(`unknown run '${runId}'`, "unknown_run");
+  }
+}
+
+async function resolveRun(repo: string, runId: string | undefined): Promise<RunState> {
+  if (runId) return readRun(repo, runId);
+  const runs = await listRuns(repo);
+  const waiting = runs.filter((run) => run.status === "waiting");
+  if (waiting.length === 1) return waiting[0];
+  if (waiting.length === 0) throw new SpecstarError("no run is waiting for approval", "not_waiting");
+  throw new SpecstarError("more than one run is waiting; pass a run id", "run_ambiguous");
+}
+
+function specPrPath(repo: string, featureId: string, n: number): string {
+  return join(repo, ".specstar", "spec-prs", `${featureId}-${n}.json`);
+}
+
+async function allocatePort(): Promise<number> {
+  const { freePort } = await import("./util.js");
+  return freePort();
+}
+
+async function ensureGitignore(repo: string): Promise<void> {
+  const marker = ".specstar/work/";
+  const needed = [".specstar/work/", ".specstar/runs/", ".specstar/spec-prs/", ".specstar/lock", ""];
+  const path = join(repo, ".gitignore");
+  let current = "";
+  try {
+    current = await readFile(path, "utf8");
+  } catch {
+    current = "";
+  }
+  if (current.includes(marker)) return;
+  const next = `${current.trimEnd()}\n\n# specstar\n${needed.join("\n")}`.replace(/^\n+/, "");
+  await writeFile(path, next.endsWith("\n") ? next : `${next}\n`);
+}
+
+async function withLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = join(repo, ".specstar", "lock");
+  await mkdir(join(repo, ".specstar"), { recursive: true });
+  const started = Date.now();
+  while (true) {
+    try {
+      const handle = await (await import("node:fs/promises")).open(lockPath, "wx");
+      await handle.writeFile(String(process.pid));
+      await handle.close();
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      const owner = Number(await readFile(lockPath, "utf8").catch(() => "0"));
+      if (!pidAlive(owner) || Date.now() - started > 15000) {
+        await rm(lockPath, { force: true });
+        continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lockPath, { force: true });
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function featureRefFor(id: string): string {
+  return featureRef(id);
+}

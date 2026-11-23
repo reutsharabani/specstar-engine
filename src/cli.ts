@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { isAgentName, loadConfig, type RunnerKind } from "./config.js";
+import { serve } from "./daemon.js";
+import { featureRef } from "./feature.js";
+import {
+  approveRun,
+  createFeature,
+  getRun,
+  initRepo,
+  launchFeature,
+  listRuns,
+  readPrompt,
+  setAgent,
+  setPrompt,
+  type RunState,
+} from "./pipeline.js";
+import { buildCliInvocation } from "./runners.js";
+import { describeSandbox, probeSandbox, readDockerfile } from "./sandbox.js";
+import { packageRoot, SpecstarError } from "./util.js";
+
+interface Flags {
+  repo: string;
+  json: boolean;
+  port?: number;
+  force: boolean;
+  title?: string;
+  bodyFile?: string;
+  supersedes?: string[];
+  start: boolean;
+  model?: string;
+  runner?: string;
+  text?: string;
+  file?: string;
+  help: boolean;
+}
+
+async function main(): Promise<void> {
+  let flags: Flags | undefined;
+  try {
+    const [command, ...tail] = process.argv.slice(2);
+    flags = parseFlags(tail);
+    const args = positional(flags);
+    const repo = resolve(flags.repo);
+    if (!command || command === "help" || flags.help) {
+      process.stdout.write(helpText());
+      return;
+    }
+    if (command === "version") {
+      process.stdout.write(`${pkg().version}\n`);
+      return;
+    }
+    if (command === "about") {
+      await printAbout(repo);
+      return;
+    }
+    if (command === "init") {
+      const result = await initRepo(repo, { force: flags.force });
+      emit(flags, result, result.created ? `initialized ${repo} at ${result.commit}` : `already initialized (${result.commit})`);
+      return;
+    }
+    if (command === "serve") {
+      await runServe(repo, flags.port);
+      return;
+    }
+    if (command === "start") {
+      const init = await initRepo(repo);
+      if (init.created) process.stderr.write(`initialized ${repo}\n`);
+      await runServe(repo, flags.port);
+      return;
+    }
+    if (command === "status") {
+      const runId = args[0];
+      if (runId) {
+        const run = await getRun(repo, runId);
+        emit(flags, run, formatRun(run));
+        return;
+      }
+      const runs = await listRuns(repo);
+      emit(flags, { runs }, runs.length === 0 ? "no runs yet" : runs.map(formatRun).join("\n\n"));
+      return;
+    }
+    if (command === "approve") {
+      const run = await approveRun(repo, args[0]);
+      emit(flags, run, formatRun(run));
+      if (run.status === "failed") process.exitCode = 1;
+      return;
+    }
+    if (command === "feature" && args[0] === "new") {
+      const slug = args[1];
+      if (!slug) throw new SpecstarError("usage: specstar feature new <slug>", "usage");
+      const body = flags.bodyFile ? await readFile(flags.bodyFile, "utf8") : undefined;
+      const feature = await createFeature(repo, {
+        slug,
+        title: flags.title,
+        body,
+        supersedes: flags.supersedes,
+      });
+      if (!flags.start) {
+        emit(flags, { feature }, `created ${feature.path} on ${feature.ref}`);
+        return;
+      }
+      const run = await launchFeature(repo, feature.id, { wait: true });
+      emit(flags, { feature, run }, formatRun(run));
+      if (run.status === "failed") process.exitCode = 1;
+      return;
+    }
+    if (command === "agent" && args[0] === "set") {
+      const name = args[1];
+      if (!name || !isAgentName(name)) throw new SpecstarError("usage: specstar agent set <sanity|implementor|tester|verifier>", "usage");
+      if (!flags.model && !flags.runner) throw new SpecstarError("pass --model and/or --runner", "usage");
+      const result = await setAgent(repo, name, {
+        model: flags.model,
+        runner: flags.runner as RunnerKind | undefined,
+      });
+      emit(flags, { agent: name, ...result }, `updated ${name} in ${result.commit}`);
+      return;
+    }
+    if (command === "agent" && args[0] === "prompt") {
+      const name = args[1];
+      if (!name || !isAgentName(name)) throw new SpecstarError("usage: specstar agent prompt <agent>", "usage");
+      const content = flags.text ?? (flags.file ? await readFile(flags.file, "utf8") : "");
+      if (!content.trim()) {
+        process.stdout.write(await readPrompt(repo, name));
+        return;
+      }
+      const result = await setPrompt(repo, name, content);
+      emit(flags, { agent: name, ...result }, `committed ${name} prompt ${result.commit}`);
+      return;
+    }
+    if (command === "sandbox" && args[0] === "doctor") {
+      const report = await describeSandbox();
+      const dockerfile = await readDockerfile();
+      emit(flags, { ...report, dockerfileText: dockerfile }, formatDoctor(report, dockerfile));
+      return;
+    }
+    if (command === "sandbox" && args[0] === "probe") {
+      const result = await probeSandbox();
+      emit(flags, result, result.note);
+      if (result.dockerAvailable && !result.dockerExecuted) process.exitCode = 1;
+      if (!result.dockerAvailable && result.echoed !== String(result.port)) process.exitCode = 1;
+      return;
+    }
+    if (command === "runner" && args[0] === "argv") {
+      const kind = flags.runner;
+      if (kind !== "claude" && kind !== "codex" && kind !== "opencode") {
+        throw new SpecstarError("usage: specstar runner argv --runner claude|codex|opencode --model <model>", "usage");
+      }
+      const invocation = buildCliInvocation(kind, flags.model ?? "MODEL", "PROMPT");
+      emit(flags, { command: invocation.command, args: invocation.args }, [invocation.command, ...invocation.args].join(" "));
+      return;
+    }
+    throw new SpecstarError(`unknown command '${command}'. Run specstar help.`, "usage");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (flags?.json) {
+      process.stdout.write(JSON.stringify({ error: message, code: error instanceof SpecstarError ? error.code : "failed" }) + "\n");
+    } else {
+      process.stderr.write(`${message}\n`);
+    }
+    process.exitCode = 1;
+  }
+}
+
+async function runServe(repo: string, portFlag: number | undefined): Promise<void> {
+  const config = await loadConfig(repo);
+  const daemon = await serve(repo, portFlag ?? config.port);
+  process.stdout.write(`Specstar listening on ${daemon.url}\n`);
+  await new Promise(() => {});
+}
+
+async function printAbout(repo: string): Promise<void> {
+  try {
+    const specifier = new URL("./about.js", import.meta.url).href;
+    const mod = (await import(specifier)) as { renderAbout?: (repo: string) => string | Promise<string> };
+    if (!mod.renderAbout) throw new Error("missing about");
+    const text = await mod.renderAbout(repo);
+    process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+  } catch {
+    process.stderr.write("specstar about is not part of this build yet\n");
+    process.exitCode = 1;
+  }
+}
+
+function emit(flags: Flags, value: unknown, human: string): void {
+  if (flags.json) process.stdout.write(JSON.stringify(value) + "\n");
+  else process.stdout.write(human.endsWith("\n") ? human : `${human}\n`);
+}
+
+function formatRun(run: RunState): string {
+  const mismatch = run.anchorMismatch
+    ? run.anchorMismatch.match
+      ? "anchors match"
+      : `anchor mismatch implementor-only [${run.anchorMismatch.onlyImplementor.join(", ")}] tester-only [${run.anchorMismatch.onlyTester.join(", ")}]`
+    : "no plan yet";
+  const lines = [
+    `Run ${run.id}`,
+    `  Feature: ${run.featureId} ${run.slug} (${featureRef(run.featureId)})`,
+    `  Status: ${run.status}  stage: ${run.stage}  round: ${run.round}  revision: ${run.revision}`,
+    `  ${mismatch}`,
+  ];
+  if (run.mergeCommit) lines.push(`  Merge: ${run.mergeCommit}`);
+  if (run.error) lines.push(`  Error: ${run.error.code}: ${run.error.message}`);
+  const open = run.specPrs.filter((item) => item.state === "open");
+  for (const pr of run.specPrs) {
+    lines.push(`  Spec PR ${pr.head} -> ${pr.target} risk ${pr.risk} (${pr.state})`);
+  }
+  if (run.status === "waiting" && open.length > 0) lines.push("  Approve to merge the spec PR and start the next cycle.");
+  if (run.status === "waiting" && run.stage === "need_approval") lines.push("  Approve to run blind execution.");
+  return lines.join("\n");
+}
+
+function formatDoctor(
+  report: Awaited<ReturnType<typeof describeSandbox>>,
+  dockerfile: string,
+): string {
+  return [
+    `Docker: ${report.dockerAvailable ? "available" : "unavailable, local sandbox is the fallback"}`,
+    `Dockerfile: ${report.dockerfile}`,
+    dockerfile.split("\n")[0],
+    `Scripted: ${report.commands.scripted.join(" ")}`,
+  ].join("\n");
+}
+
+function parseFlags(argv: string[]): Flags {
+  const flags: Flags = {
+    repo: process.cwd(),
+    json: false,
+    force: false,
+    start: true,
+    help: false,
+  };
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === "--json") flags.json = true;
+    else if (token === "--force") flags.force = true;
+    else if (token === "--no-start") flags.start = false;
+    else if (token === "--help" || token === "-h") flags.help = true;
+    else if (token === "--repo") flags.repo = argv[++i] ?? flags.repo;
+    else if (token === "--port") flags.port = Number(argv[++i]);
+    else if (token === "--title") flags.title = argv[++i];
+    else if (token === "--body-file") flags.bodyFile = argv[++i];
+    else if (token === "--supersedes") flags.supersedes = (argv[++i] ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+    else if (token === "--model") flags.model = argv[++i];
+    else if (token === "--runner") flags.runner = argv[++i];
+    else if (token === "--text") flags.text = argv[++i];
+    else if (token === "--file") flags.file = argv[++i];
+    else if (token.startsWith("--")) throw new SpecstarError(`unknown flag ${token}`, "usage");
+    else positional.push(token);
+  }
+  (flags as Flags & { _: string[] })._ = positional;
+  return flags;
+}
+
+function positional(flags: Flags): string[] {
+  return (flags as Flags & { _: string[] })._;
+}
+
+function pkg(): { version: string } {
+  return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+}
+
+function helpText(): string {
+  return `Specstar — blind spec-driven development (milestone 1)
+
+Usage:
+  specstar init [--repo dir]
+  specstar start [--port 4310] [--repo dir]
+  specstar serve [--port 4310] [--repo dir]
+  specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start]
+  specstar status [run-id] [--json]
+  specstar approve [run-id]
+  specstar agent set <agent> --model <model> [--runner scripted|claude|codex|opencode]
+  specstar agent prompt <agent> [--text text | --file path]
+  specstar sandbox doctor [--json]
+  specstar sandbox probe [--json]
+  specstar runner argv --runner claude|codex|opencode --model <model>
+  specstar version
+  specstar about
+
+Feature branches live at refs/specstar/feat/<id>.
+Spec PRs land on refs/specstar/suggest/<id>/<n> and target that feature branch.
+The daemon listens on http://127.0.0.1:4310 unless --port or config.toml says otherwise.
+Package root: ${packageRoot()}
+`;
+}
+
+void main();

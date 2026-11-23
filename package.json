@@ -1,0 +1,21 @@
+{
+  "name": "specstar",
+  "version": "0.1.0",
+  "description": "Blind spec-driven development. Four agents, git-isolated worktrees, risk-graded spec PRs.",
+  "type": "module",
+  "bin": {
+    "specstar": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test --test-timeout 300000 tests/*.test.mjs",
+    "specstar": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}
