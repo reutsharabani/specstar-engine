@@ -11,6 +11,11 @@
       "id": "0005-about",
       "feature": "0005",
       "run": "node tests/about.test.mjs"
+    },
+    {
+      "id": "0006-studio",
+      "feature": "0006",
+      "run": "node tests/studio-mark.test.mjs"
     }
   ]
 }
