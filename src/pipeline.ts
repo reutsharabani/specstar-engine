@@ -452,7 +452,7 @@ async function acceptAgentCommit(
     agent === "implementor"
       ? `refs/specstar/impl/${feature.id}/${run.round}`
       : `refs/specstar/test/${feature.id}/${run.round}`;
-  await git(repo, ["fetch", "--no-tags", clone.path, `HEAD:${ref}`]);
+  await git(repo, ["fetch", "--no-tags", clone.path, `+HEAD:${ref}`]);
   if (agent === "implementor") run.implRef = ref;
   else run.testRef = ref;
   await saveRun(repo, run);
@@ -531,7 +531,7 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
       );
     }
     const verifyRef = `refs/specstar/verify/${feature.id}/${run.round}`;
-    await git(repo, ["fetch", "--no-tags", dest, `${candidate}:${verifyRef}`]);
+    await git(repo, ["fetch", "--no-tags", dest, `+${candidate}:${verifyRef}`]);
     run.verifyRef = verifyRef;
     cloneRecord.head = candidate;
     await land(repo, run, feature, verifyRef, emit);
