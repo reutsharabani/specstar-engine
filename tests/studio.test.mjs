@@ -17,22 +17,28 @@ test("terminal studio renders status, log, and a one-shot dashboard", async () =
   const log = await specstar(["log", "--repo", ROOT], plain);
   assert.equal(log.code, 0, log.stderr);
   assert.match(log.stdout, /0005/);
-  assert.match(log.stdout, /Prompts-Commit/);
-  assert.match(log.stdout, /Verifier/);
+  assert.match(log.stdout, /pass/);
   assert.doesNotMatch(log.stdout, /\u001b\[/);
+  for (const line of log.stdout.split("\n").filter(Boolean)) {
+    assert.ok(line.length <= 100, line);
+    assert.equal(line.includes("0005") && line.includes("0006"), false);
+  }
 
   const once = await specstar(["ui", "--once", "--repo", ROOT], plain);
   assert.equal(once.code, 0, once.stderr);
-  for (const label of ["Pipeline", "Features", "Spec PRs", "Agents", "Sandbox", "Implementor", "Tester"]) {
+  for (const label of ["Pipeline", "Implementor", "Tester", "Sandbox", "Features"]) {
     assert.match(once.stdout, new RegExp(label));
   }
-  assert.match(once.stdout, /--no-local/);
-  assert.match(once.stdout, /\/work|clone>:\/work|<clone>:\/work/);
+  const rows = once.stdout.split("\n");
+  assert.ok(rows.some((line) => line.includes("0005") && !line.includes("0006")));
+  assert.ok(rows.some((line) => line.includes("0006") && !line.includes("0005")));
+  for (const line of rows) assert.ok(line.length <= 100, line);
 
   const dashboard = await specstar(["dashboard", "--repo", ROOT], { env: { NO_COLOR: "1", COLUMNS: "48" } });
   assert.equal(dashboard.code, 0, dashboard.stderr);
   assert.match(dashboard.stdout, /Pipeline/);
   assert.doesNotMatch(dashboard.stdout, /\u001b\[/);
+  for (const line of dashboard.stdout.split("\n")) assert.ok(line.length <= 48, line);
 });
 
 test("studio HTTP API and web assets serve the repository", async () => {

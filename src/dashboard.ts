@@ -1,52 +1,23 @@
 import { AGENT_NAMES } from "./config.js";
-import type { StudioSnapshot } from "./studio.js";
+import type { FeatureView, StudioSnapshot } from "./studio.js";
 import { loadStudio } from "./studio.js";
-import {
-  badge,
-  clip,
-  colorEnabled,
-  frame,
-  pad,
-  paint,
-  riskTone,
-  termSize,
-  visibleLength,
-  VIEWS,
-  type ViewName,
-} from "./term.js";
+import { clip, colorEnabled, paint, termSize, visibleLength } from "./term.js";
+
+type Tab = (typeof TABS)[number];
+
+const TABS = ["Pipeline", "Features", "Approvals", "Agents", "Sandbox"] as const;
+const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export async function renderStatus(repo: string, width = termSize().width): Promise<string> {
-  const studio = await loadStudio(repo);
-  return renderOverview(studio, width).join("\n");
+  return statusLines(await loadStudio(repo), width, 0).join("\n");
 }
 
 export async function renderLog(repo: string, width = termSize().width): Promise<string> {
-  const studio = await loadStudio(repo);
-  return renderTimeline(studio, width).join("\n");
+  return logLines(await loadStudio(repo), width).join("\n");
 }
 
 export async function renderOnce(repo: string, width = termSize().width): Promise<string> {
-  const studio = await loadStudio(repo);
-  const enabled = colorEnabled();
-  const lines = [
-    ...header(studio, width, enabled),
-    "",
-    paint("Pipeline", "1", enabled),
-    ...pipelineDiagram(studio, width, enabled),
-    "",
-    paint("Features", "1", enabled),
-    ...featureTable(studio, width, enabled),
-    "",
-    paint("Spec PRs", "1", enabled),
-    ...specTable(studio, width, enabled),
-    "",
-    paint("Agents", "1", enabled),
-    ...agentTable(studio, width, enabled),
-    "",
-    paint("Sandbox", "1", enabled),
-    ...sandboxBlock(studio, width, enabled),
-  ];
-  return lines.join("\n");
+  return onceLines(await loadStudio(repo), width, 0).join("\n");
 }
 
 export async function runInteractive(repo: string): Promise<void> {
@@ -60,23 +31,24 @@ export async function runInteractive(repo: string): Promise<void> {
   process.stdout.write("\x1b[?1049h\x1b[?25l");
   let view = 0;
   let selected = 0;
+  let tick = 0;
   let studio = await loadStudio(repo);
   let closed = false;
   const draw = () => {
     const { width, height } = termSize();
-    const lines = renderView(studio, VIEWS[view], selected, width, height);
+    const lines = viewLines(studio, TABS[view], selected, width, height, tick);
     process.stdout.write(`\x1b[H\x1b[2J${lines.join("\n")}`);
   };
-  const refresh = async () => {
-    try {
-      studio = await loadStudio(repo);
-      if (!closed) draw();
-    } catch (error) {
-      if (!closed) process.stderr.write(`\n${error instanceof Error ? error.message : String(error)}\n`);
-    }
-  };
   draw();
-  const timer = setInterval(() => void refresh(), 1500);
+  const timer = setInterval(() => {
+    tick = (tick + 1) % 120;
+    if (!closed) draw();
+  }, 120);
+  const refresh = setInterval(() => {
+    loadStudio(repo).then((next) => {
+      studio = next;
+    }).catch(() => undefined);
+  }, 1500);
   await new Promise<void>((resolve) => {
     const onData = (buf: Buffer) => {
       const key = buf.toString("utf8");
@@ -85,16 +57,12 @@ export async function runInteractive(repo: string): Promise<void> {
         resolve();
         return;
       }
-      if (key === "h" || key === "\u001b[D") view = (view + VIEWS.length - 1) % VIEWS.length;
-      else if (key === "l" || key === "\u001b[C" || key === "\t") view = (view + 1) % VIEWS.length;
+      if (key === "h" || key === "\u001b[D") view = (view + TABS.length - 1) % TABS.length;
+      else if (key === "l" || key === "\u001b[C" || key === "\t") view = (view + 1) % TABS.length;
       else if (key >= "1" && key <= "5") view = Number(key) - 1;
       else if (key === "j" || key === "\u001b[B") selected += 1;
       else if (key === "k" || key === "\u001b[A") selected = Math.max(0, selected - 1);
-      else if (key === "r") {
-        void refresh();
-        return;
-      }
-      const max = itemCount(studio, VIEWS[view]);
+      const max = count(studio, TABS[view]);
       if (selected >= max) selected = Math.max(0, max - 1);
       draw();
     };
@@ -102,6 +70,7 @@ export async function runInteractive(repo: string): Promise<void> {
       if (closed) return;
       closed = true;
       clearInterval(timer);
+      clearInterval(refresh);
       stdin.off("data", onData);
       if (stdin.isTTY) stdin.setRawMode(false);
       process.stdout.write("\x1b[?25h\x1b[?1049l");
@@ -110,265 +79,157 @@ export async function runInteractive(repo: string): Promise<void> {
   });
 }
 
-function renderOverview(studio: StudioSnapshot, width: number): string[] {
-  const enabled = colorEnabled();
+function statusLines(studio: StudioSnapshot, width: number, tick: number): string[] {
+  const on = colorEnabled();
+  const landed = studio.features.filter((feature) => feature.status === "landed").length;
+  const total = Math.max(1, studio.features.length);
   return [
-    ...header(studio, width, enabled),
+    fit(`${led(true, on, tick)} Specstar  ${studio.branch}  ${studio.headShort ?? "—"}  prompts ${studio.promptsShort ?? "—"}`, width),
+    fit(`${bar(landed, total, 12)}  ${landed}/${studio.features.length}`, width),
     "",
-    ...pipelineDiagram(studio, width, enabled),
-    "",
-    ...featureTable(studio, width, enabled).slice(0, 12),
-    "",
-    ...specTable(studio, width, enabled).slice(0, 6),
-    "",
-    ...agentTable(studio, width, enabled),
-    "",
-    ...sandboxBlock(studio, width, enabled).slice(0, 8),
+    fit(pipe(studio, on, tick, width), width),
+    fit(studio.features.map((feature) => feature.id).join(" "), width),
+    fit(AGENT_NAMES.map((name) => `${led(true, on, tick)} ${name}`).join("  "), width),
+    fit(`${led(studio.sandbox.effective === "docker", on, tick)} sandbox ${studio.sandbox.effective}`, width),
   ];
 }
 
-function renderTimeline(studio: StudioSnapshot, width: number): string[] {
-  const enabled = colorEnabled();
-  const lines = [...header(studio, width, enabled), "", paint("Feature provenance", "1", enabled), ""];
-  if (studio.features.length === 0) {
-    lines.push("No features on this branch yet.");
-    return lines;
-  }
-  for (const feature of studio.features) {
-    const mark = feature.landed ? paint("●", "32", enabled) : paint("○", "2", enabled);
-    lines.push(`${mark} ${paint(feature.id, "1", enabled)}  ${clip(feature.title, Math.max(10, width - 20))}`);
-    lines.push(`  ${badge(feature.status, feature.status === "landed" ? "pass" : feature.status === "failed" ? "fail" : "info", enabled)}  supersedes ${feature.supersedes.join(", ") || "—"}`);
-    if (feature.landed) {
-      const t = feature.landed.trailers;
-      lines.push(`  ${feature.landed.short}  ${clip(feature.landed.subject, Math.max(10, width - 16))}`);
-      lines.push(`  Feature-Revision ${t.featureRevision ?? "—"}   Verifier ${t.verifierResult ?? "—"}`);
-      lines.push(`  Prompts-Commit ${short(t.promptsCommit)}   Run ${t.specstarRun ?? "—"}`);
-      lines.push(`  Implementor ${t.implementorModel ?? "—"}   Tester ${t.testerModel ?? "—"}`);
-    } else {
-      lines.push("  No land commit with Verifier-Result on this branch yet.");
-    }
-    lines.push("");
-  }
-  return lines;
+function logLines(studio: StudioSnapshot, width: number): string[] {
+  const on = colorEnabled();
+  return [...studio.features].reverse().map((feature) => featureLine(feature, width, on, 0, true));
 }
 
-function renderView(studio: StudioSnapshot, view: ViewName, selected: number, width: number, height: number): string[] {
-  const enabled = colorEnabled();
-  const narrow = width < 78;
-  const body = viewBody(studio, view, selected, width, enabled);
-  const detail = detailPane(studio, view, selected, enabled);
-  const hint = narrow
-    ? "q quit  h/l view  j/k select  r refresh"
-    : "q quit   h/l or 1–5 switch view   j/k select   r refresh   live every 1.5s";
-  const chrome = [
-    ...header(studio, width, enabled),
-    navLine(view, width, enabled),
+function onceLines(studio: StudioSnapshot, width: number, tick: number): string[] {
+  const on = colorEnabled();
+  const landed = studio.features.filter((feature) => feature.status === "landed").length;
+  const total = Math.max(1, studio.features.length);
+  return [
+    fit(`${led(true, on, tick)} Specstar  ${studio.branch}  ${studio.headShort ?? "—"}`, width),
+    fit(`${bar(landed, total, Math.min(20, Math.max(8, width - 16)))}  ${landed}/${studio.features.length}`, width),
+    "",
+    "Pipeline",
+    fit(pipe(studio, on, tick, width), width),
+    fit(`${spin(tick, on)} Implementor   app`, width),
+    fit(`${spin(tick, on)} Tester        tests/`, width),
+    "",
+    "Features",
+    ...[...studio.features].reverse().map((feature) => featureLine(feature, width, on, tick, false)),
+    "",
+    fit(`Sandbox  ${led(studio.sandbox.effective === "docker", on, tick)} ${studio.sandbox.effective}`, width),
+  ];
+}
+
+function viewLines(studio: StudioSnapshot, view: Tab, selected: number, width: number, height: number, tick: number): string[] {
+  const on = colorEnabled();
+  const tabs = TABS.map((name, index) => (name === view ? paint(` ${index + 1} ${name} `, "1;30;43", on) : ` ${index + 1} ${name} `)).join("");
+  const landed = studio.features.filter((feature) => feature.status === "landed").length;
+  const head = [
+    fit(tabs, width),
+    fit(`${led(true, on, tick)} ${studio.branch} ${studio.headShort ?? "—"}  ${bar(landed, Math.max(1, studio.features.length), 10)}`, width),
     "",
   ];
-  const room = Math.max(6, height - chrome.length - 3);
-  const shown = body.slice(0, narrow ? room : Math.max(4, room - detail.length - 1));
-  const lines = [...chrome, ...shown];
-  if (!narrow) {
-    lines.push("");
-    lines.push(...detail);
-  }
+  const body = tabBody(studio, view, selected, width, on, tick);
+  const lines = [...head, ...body];
   while (lines.length < height - 1) lines.push("");
-  lines.push(paint(clip(hint, width), "2", enabled));
-  return lines.slice(0, height);
+  lines.push(fit(paint("q quit   h l views   j k select", "2", on), width));
+  return lines.slice(0, height).map((line) => fit(line, width));
 }
 
-function viewBody(studio: StudioSnapshot, view: ViewName, selected: number, width: number, enabled: boolean): string[] {
-  if (view === "Pipeline") return markSelected(pipelineDiagram(studio, width, enabled), selected);
-  if (view === "Features") return markSelected(featureTable(studio, width, enabled), selected);
-  if (view === "Spec PRs") return markSelected(specTable(studio, width, enabled), selected);
-  if (view === "Agents") return markSelected(agentTable(studio, width, enabled), selected);
-  return sandboxBlock(studio, width, enabled);
-}
-
-function detailPane(studio: StudioSnapshot, view: ViewName, selected: number, enabled: boolean): string[] {
-  if (view === "Features") {
-    const feature = studio.features[selected];
-    if (!feature) return [paint("No feature selected.", "2", enabled)];
+function tabBody(studio: StudioSnapshot, view: Tab, selected: number, width: number, on: boolean, tick: number): string[] {
+  if (view === "Pipeline") {
     return [
-      paint(`${feature.id}  ${feature.title}`, "1", enabled),
-      `${feature.path}  rev ${feature.revision}  ${feature.ref}`,
-      feature.landed
-        ? `landed ${feature.landed.short}  prompts ${short(feature.landed.trailers.promptsCommit)}  ${feature.landed.trailers.verifierResult ?? ""}`
-        : "Not landed through a Specstar merge commit yet.",
+      "Pipeline",
+      "",
+      fit(pipe(studio, on, tick, width), width),
+      "",
+      fit(`${mark(selected === 0, on)} ${spin(tick, on)} Implementor  app`, width),
+      fit(`${mark(selected === 1, on)} ${spin(tick, on)} Tester       tests/`, width),
+      "",
+      fit(`${led(true, on, tick)} Verifier`, width),
+      fit(`${led(true, on, tick)} main`, width),
     ];
   }
-  if (view === "Spec PRs") {
-    const pr = studio.specPrs[selected];
-    if (!pr) return [paint("No spec PR selected.", "2", enabled)];
+  if (view === "Features") {
+    return [...studio.features].reverse().map((feature, index) => mark(index === selected, on) + featureLine(feature, width - 2, on, tick, false));
+  }
+  if (view === "Approvals") {
+    if (studio.specPrs.length === 0 && !studio.runs.some((run) => run.status === "waiting")) {
+      return [fit(`${led(true, on, tick)} All clear`, width)];
+    }
     return [
-      paint(`${pr.head}  →  ${pr.target}`, "1", enabled),
-      `${pr.summary || "Verifier opened this suggestion after the suite failed."}`,
-      `auto-merge ≤ ${studio.config.autoMergeMaxRisk}  rounds ${studio.config.maxAutoRounds}`,
+      ...studio.runs.filter((run) => run.status === "waiting").map((run) => fit(`${led(false, on, tick)} ${run.featureId}  ${run.stage}`, width)),
+      ...studio.specPrs.map((pr) => fit(`${led(pr.state !== "merged", on, tick)} ${pr.risk.toUpperCase()}  ${pr.featureId}/${pr.n}  ${pr.state}`, width)),
     ];
   }
   if (view === "Agents") {
-    const name = AGENT_NAMES[selected];
-    if (!name) return [];
-    const agent = studio.config.agents[name];
-    const history = studio.promptHistory[name][0];
-    return [
-      paint(name, "1", enabled),
-      `${agent.runner}  ${agent.model}`,
-      history ? `latest prompt ${history.short}  features ${history.features.join(", ") || "—"}` : "No prompt commit yet.",
-    ];
-  }
-  if (view === "Pipeline") {
-    const run = studio.runs[selected] ?? studio.runs[0];
-    if (!run) return [paint("No runs recorded in .specstar/runs.", "2", enabled)];
-    return [
-      paint(run.id, "1", enabled),
-      `${run.featureId} ${run.slug}  ${run.status}  ${run.stage}  round ${run.round}`,
-      run.anchorMismatch
-        ? run.anchorMismatch.match
-          ? "anchors match"
-          : `mismatch  impl [${run.anchorMismatch.onlyImplementor.join(", ")}]  test [${run.anchorMismatch.onlyTester.join(", ")}]`
-        : "plans not recorded",
-    ];
+    return AGENT_NAMES.map((name, index) => {
+      const agent = studio.config.agents[name];
+      const sha = studio.promptHistory[name][0]?.short ?? "—";
+      return fit(`${mark(index === selected, on)} ${led(true, on, tick)} ${name.padEnd(12)} ${agent.runner.padEnd(10)} ${sha}`, width);
+    });
   }
   return [
-    paint("Isolation", "1", enabled),
-    `mode ${studio.sandbox.requested} → ${studio.sandbox.effective}`,
-    studio.sandbox.fallbackReason ?? "Docker sandbox available.",
+    fit(`${led(studio.sandbox.effective === "docker", on, tick)} ${studio.sandbox.effective}`, width),
+    "",
+    fit("app  ████████░░░░  tests", width),
+    fit(`${led(true, on, tick)} --no-local`, width),
+    fit(`${led(true, on, tick)} no origin`, width),
+    fit(`${led(true, on, tick)} /work`, width),
   ];
 }
 
-function header(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  const title = paint("Specstar", "1;33", enabled);
-  const meta = [
-    studio.branch,
-    studio.headShort ?? "no-head",
-    badge(studio.sandbox.effective === "docker" ? "docker" : `sandbox ${studio.sandbox.effective}`, studio.sandbox.effective === "docker" ? "info" : "warn", enabled),
-    `prompts ${studio.promptsShort ?? "—"}`,
-  ].join("  ");
-  const line = `${title}  ${meta}`;
-  return frame("studio", [clip(line, Math.max(10, width - 4))], width, enabled);
+function pipe(studio: StudioSnapshot, on: boolean, tick: number, width: number): string {
+  const active = studio.runs[0]?.status === "running" || studio.runs[0]?.status === "waiting";
+  const dot = (name: string) => `${active ? spin(tick, on) : led(true, on, tick)} ${name}`;
+  if (width < 72) return `${dot("Sanity")} ${dot("Impl")} ${dot("Test")}`;
+  return `${dot("Sanity")} ━ ${dot("Implementor")} ━ ${dot("Tester")} ━ ${dot("Verifier")} ━ ${led(true, on, tick)} main`;
 }
 
-function navLine(active: ViewName, width: number, enabled: boolean): string {
-  const parts = VIEWS.map((view) => (view === active ? paint(` ${view} `, "1;30;43", enabled) : paint(` ${view} `, "2", enabled)));
-  return clip(parts.join(paint(" ", "0", enabled)), width);
+function featureLine(feature: FeatureView, width: number, on: boolean, tick: number, verbose: boolean): string {
+  const passed = feature.status === "landed";
+  const dot = passed ? led(true, on, tick) : feature.status === "failed" ? paint("●", "31", on) : paint("○", "2", on);
+  const sha = (feature.landed?.short ?? "—").slice(0, 7);
+  const bits = passed ? "▰▰▰▰" : feature.status === "waiting" ? "▰▰▰░" : "▰░░░";
+  const badge = passed ? "pass" : feature.status === "on-main" ? "main" : feature.status;
+  const prefix = verbose
+    ? `${dot} ${feature.id}  ${sha}  ${badge}  `
+    : `${dot} ${feature.id} ${bits} ${sha}  `;
+  const room = Math.max(0, width - visibleLength(prefix));
+  return fit(`${prefix}${clip(flat(feature.title), room)}`, width);
 }
 
-function pipelineDiagram(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  const run = studio.runs[0];
-  const stage = run?.stage ?? "";
-  const mark = (name: string, on: boolean) => badge(name, on ? "warn" : "muted", enabled);
-  const sanityOn = ["need_sanity", "need_plan", "need_approval"].includes(stage) || stage === "need_sanity";
-  const planOn = stage === "need_plan" || stage === "need_approval";
-  const execOn = stage === "need_execute";
-  const verifyOn = stage === "need_verify" || stage === "need_spec_merge";
-  const landed = run?.status === "landed" || stage === "done";
-  const spec = stage === "need_spec_merge" || (run?.specPrs?.length ?? 0) > 0;
-  const lines = [
-    `${mark("Sanity", sanityOn || Boolean(run))} ──▶  parallel blind plans  ──▶  ${mark("Verifier", verifyOn)}  ──▶  ${landed ? badge("Landed on main", "pass", enabled) : spec ? badge("Spec PR loopback", "warn", enabled) : badge("Landed on main", "muted", enabled)}`,
-    "",
-    `          ${mark("Implementor", planOn || execOn)}   app tree     sandbox isolated`,
-    `          ${mark("Tester", planOn || execOn)}        tests/       sandbox isolated`,
-  ];
-  if (width < 78) {
-    return [
-      mark("1 Sanity", Boolean(run)),
-      mark("2 Implementor", planOn || execOn) + "  app tree",
-      mark("2 Tester", planOn || execOn) + "  tests/",
-      mark("3 Verifier", verifyOn),
-      landed ? badge("4 Landed on main", "pass", enabled) : badge("4 Spec PR or idle", spec ? "warn" : "muted", enabled),
-    ];
-  }
-  if (run) {
-    lines.push("");
-    lines.push(`${run.id}  ${run.featureId} ${run.slug}  ${badge(run.status, run.status === "landed" ? "pass" : run.status === "failed" ? "fail" : "info", enabled)}  ${run.stage}`);
-  } else {
-    lines.push("");
-    lines.push(paint("No active run file. Features already on main are listed below.", "2", enabled));
-  }
-  return lines;
+function bar(done: number, total: number, cells: number): string {
+  const filled = Math.round((done / Math.max(1, total)) * cells);
+  return "█".repeat(filled) + "░".repeat(Math.max(0, cells - filled));
 }
 
-function featureTable(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  if (studio.features.length === 0) return ["No feature files in features/."];
-  const lines = [paint("ID     STATUS       SUPERSEDES  LAND     TITLE", "2", enabled)];
-  for (const feature of studio.features) {
-    const status = badge(feature.status, feature.status === "landed" ? "pass" : feature.status === "failed" ? "fail" : "info", enabled);
-    const toneWidth = feature.status.length + 2;
-    const padded = status + " ".repeat(Math.max(0, 12 - toneWidth));
-    const supersedes = (feature.supersedes.join(",") || "—").padEnd(10);
-    const sha = (feature.landed?.short ?? "—").padEnd(8);
-    if (width < 78) lines.push(`${paint(feature.id, "1", enabled)} ${status} ${clip(feature.title, 22)}`);
-    else lines.push(`${paint(feature.id, "1", enabled)}  ${padded}  ${paint(supersedes, "2", enabled)} ${paint(sha, "2", enabled)} ${clip(feature.title, Math.max(12, width - 48))}`);
-  }
-  return lines;
+function led(live: boolean, on: boolean, tick: number): string {
+  const glyph = live && tick % 8 < 4 ? "◉" : "●";
+  return paint(glyph, live ? "32" : "33", on);
 }
 
-function specTable(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  const policy = `auto-merge ≤ ${studio.config.autoMergeMaxRisk}   max rounds ${studio.config.maxAutoRounds}`;
-  if (studio.specPrs.length === 0) return [policy, paint("No spec PRs on refs/specstar/suggest or in run state.", "2", enabled)];
-  const lines = [policy];
-  for (const pr of studio.specPrs) {
-    lines.push(
-      `${badge(pr.risk, riskTone(pr.risk), enabled)} ${badge(pr.state, pr.state === "merged" ? "pass" : "warn", enabled)}  ${clip(`${pr.head} → ${pr.target}`, Math.max(16, width - 28))}`,
-    );
-  }
-  return lines;
+function spin(tick: number, on: boolean): string {
+  return paint(SPIN[tick % SPIN.length], "33", on);
 }
 
-function agentTable(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  const lines: string[] = [];
-  for (const name of AGENT_NAMES) {
-    const agent = studio.config.agents[name];
-    const latest = studio.promptHistory[name][0];
-    const linked = latest?.features.length ? latest.features.join(",") : "—";
-    if (width < 78) {
-      lines.push(`${paint(name, "1", enabled)}  ${agent.runner}`);
-      lines.push(`  ${clip(agent.model, width - 4)}  prompt ${latest?.short ?? "—"}`);
-    } else {
-      lines.push(
-        `${paint(pad(name, 13), "1", enabled)} ${pad(agent.runner, 10)} ${clip(agent.model, 28)}  ${latest?.short ?? "—"}  features ${linked}`,
-      );
-    }
-  }
-  return lines;
+function mark(onRow: boolean, enabled: boolean): string {
+  return onRow ? paint("▸ ", "33", enabled) : "  ";
 }
 
-function sandboxBlock(studio: StudioSnapshot, width: number, enabled: boolean): string[] {
-  const command = studio.sandbox.commands.scripted.join(" ");
-  const lines = [
-    `requested ${studio.sandbox.requested}   effective ${badge(studio.sandbox.effective, studio.sandbox.effective === "docker" ? "info" : "warn", enabled)}   docker ${studio.sandbox.dockerAvailable ? "up" : "down"}`,
-    studio.sandbox.fallbackReason ?? "Container sandbox can run the agent entrypoint.",
-    "",
-    paint("Blind clone", "1", enabled),
-    ...studio.sandbox.blindness.map((line) => `  ${line}`),
-    "",
-    paint("Directory ownership", "1", enabled),
-    ...studio.sandbox.boundaries.map((item) => `  ${pad(item.path, 14)} ${pad(item.owner, 16)} ${item.rule}`),
-    "",
-    paint("docker run", "1", enabled),
-    "mount  one bind only: <clone>:/work",
-    clip(command, Math.max(20, width - 2)),
-  ];
-  return lines;
-}
-
-function markSelected(lines: string[], selected: number): string[] {
-  if (lines.length === 0) return lines;
-  const index = Math.min(selected, lines.length - 1);
-  return lines.map((line, i) => (i === index ? `▸ ${line}` : `  ${line}`));
-}
-
-function itemCount(studio: StudioSnapshot, view: ViewName): number {
+function count(studio: StudioSnapshot, view: Tab): number {
   if (view === "Features") return Math.max(1, studio.features.length);
-  if (view === "Spec PRs") return Math.max(1, studio.specPrs.length);
   if (view === "Agents") return AGENT_NAMES.length;
-  if (view === "Pipeline") return Math.max(1, studio.runs.length);
-  return 1;
+  if (view === "Approvals") return Math.max(1, studio.specPrs.length + studio.runs.filter((run) => run.status === "waiting").length);
+  return 2;
 }
 
-function short(sha: string | undefined): string {
-  return sha ? sha.slice(0, 7) : "—";
+function flat(text: string): string {
+  return text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-void visibleLength;
+function fit(text: string, width: number): string {
+  const plain = text.replace(/\x1b\[[0-9;]*m/g, "");
+  if (plain.length <= width) return text;
+  if (width <= 1) return plain.slice(0, Math.max(0, width));
+  return `${plain.slice(0, width - 1)}…`;
+}

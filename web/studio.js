@@ -1,52 +1,67 @@
+const params = new URLSearchParams(location.search);
 const state = {
   view: location.hash.replace("#", "") || "pipeline",
-  overview: null,
+  data: null,
   selected: 0,
-  events: [],
+  picked: false,
+  demo: params.has("demo") ? "plan" : null,
   preview: null,
-  diff: "",
-  prompts: {},
-  busy: false,
+  tab: "spec",
 };
 
 const views = ["pipeline", "features", "compose", "approvals", "agents", "sandbox"];
 const titles = {
-  pipeline: ["Pipeline", "Sanity, two blind lanes, then the verifier."],
-  features: ["Feature stream", "Ordered specs and the commits that landed them."],
-  compose: ["Composer", "Write the contract. Sanity checks it before a run starts."],
-  approvals: ["Approvals", "Plans waiting on you, and risk-graded spec PRs."],
-  agents: ["Agent studio", "Models, runners, and prompts that commit themselves."],
-  sandbox: ["Sandbox", "How isolation is actually enforced."],
+  pipeline: "Pipeline",
+  features: "Features",
+  compose: "Composer",
+  approvals: "Approvals",
+  agents: "Agents",
+  sandbox: "Sandbox",
 };
 
 document.getElementById("nav").addEventListener("click", (event) => {
   const button = event.target.closest("button");
-  if (!button) return;
-  show(button.dataset.view);
+  if (button) show(button.dataset.view);
 });
 window.addEventListener("hashchange", () => show(location.hash.replace("#", "") || "pipeline"));
+document.getElementById("drawer").addEventListener("click", (event) => {
+  if (event.target.id === "drawer" || event.target.closest("[data-close]")) closeDrawer();
+});
+document.getElementById("modal").addEventListener("click", (event) => {
+  if (event.target.id === "modal" || event.target.closest("[data-close]")) closeModal();
+});
 
 boot();
 
 async function boot() {
-  bindEvents();
+  if (!params.has("shot")) bindEvents();
   await refresh();
   await show(views.includes(state.view) ? state.view : "pipeline");
 }
 
 function bindEvents() {
-  if (new URLSearchParams(location.search).has("shot")) return;
   const source = new EventSource("/api/events");
   const pulse = document.getElementById("pulse");
-  source.onopen = () => pulse.classList.remove("off");
-  source.onerror = () => pulse.classList.add("off");
-  const names = ["ready", "run.started", "run.phase", "run.waiting", "run.approved", "run.landed", "run.failed", "spec-pr.opened", "spec-pr.merged", "anchor.report", "sandbox.selected", "prompt.updated"];
-  for (const name of names) {
-    source.addEventListener(name, (event) => {
-      pushEvent(name, event.data);
-      if (name !== "ready") refresh().catch((error) => note(String(error)));
-    });
+  source.onopen = () => pulse.className = "led pass";
+  source.onerror = () => pulse.className = "led fail";
+  for (const name of ["run.phase", "run.waiting", "run.landed", "run.failed", "run.approved", "spec-pr.opened", "spec-pr.merged", "prompt.updated"]) {
+    source.addEventListener(name, () => refresh().catch(() => {}));
   }
+}
+
+async function refresh() {
+  const response = await fetch("/api/overview");
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || "overview failed");
+  state.data = body;
+  if (!state.picked && body.features?.length) {
+    state.selected = body.features.length - 1;
+    state.picked = true;
+  }
+  const meta = document.getElementById("rail-meta");
+  if (meta) meta.textContent = `${body.features.length} features`;
+  paintTop();
+  if (state.view !== "compose") render();
 }
 
 async function show(view) {
@@ -55,58 +70,27 @@ async function show(view) {
   for (const button of document.querySelectorAll(".nav button")) {
     button.classList.toggle("active", button.dataset.view === state.view);
   }
-  const [heading, sub] = titles[state.view];
-  document.getElementById("topbar").innerHTML = `<div><h1>${heading}</h1><p>${sub}</p></div><div class="pills" id="pills"></div>`;
-  renderPills();
-  if (state.view === "features") await ensureFeatureDiff();
+  paintTop();
   render();
 }
 
-async function refresh() {
-  const response = await fetch("/api/overview");
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "overview failed");
-  state.overview = body;
-  if (!state.picked && body.features?.length) {
-    state.selected = body.features.length - 1;
-    state.picked = true;
-  }
-  renderPills();
-  renderRail();
-  if (state.view === "features") await ensureFeatureDiff();
-  if (state.view !== "compose") render();
-}
-
-async function ensureFeatureDiff() {
-  const feature = state.overview?.features?.[state.selected];
-  if (!feature?.landed || state.diffFor === feature.id) return;
-  state.diff = await loadDiff(`/api/features/${feature.id}/diff`);
-  state.diffFor = feature.id;
-}
-
-function renderPills() {
-  const host = document.getElementById("pills");
-  const data = state.overview;
-  if (!host || !data) return;
-  host.innerHTML = [
-    pill(data.branch, "info"),
-    pill(data.headShort || "no head", "muted"),
-    pill(data.sandbox.effective === "docker" ? "docker" : `sandbox ${data.sandbox.effective}`, data.sandbox.effective === "docker" ? "info" : "warn"),
-    pill(`prompts ${data.promptsShort || "—"}`, "muted"),
-  ].join("");
-}
-
-function renderRail() {
-  const data = state.overview;
-  if (!data) return;
-  document.getElementById("rail-meta").innerHTML = `<div><strong>${escapeHtml(data.headShort || "—")}</strong> on ${escapeHtml(data.branch)}</div><div>${data.features.length} features · ${data.runs.length} runs</div>`;
+function paintTop() {
+  const data = state.data;
+  document.getElementById("topbar").innerHTML = `
+    <h1>${titles[state.view]}</h1>
+    <div class="pills">
+      ${data ? pill(data.branch) : ""}
+      ${data?.headShort ? shaButton(data.head, data.headShort) : ""}
+      ${data ? pill(data.sandbox.effective === "docker" ? "docker" : "local") : ""}
+    </div>`;
+  bindSha(document.getElementById("topbar"));
 }
 
 function render() {
   const root = document.getElementById("view");
-  const data = state.overview;
+  const data = state.data;
   if (!data) {
-    root.innerHTML = `<p class="empty">Loading the repository…</p>`;
+    root.innerHTML = `<div class="meter"><span class="spin"></span></div>`;
     return;
   }
   if (state.view === "pipeline") root.innerHTML = pipelineHtml(data);
@@ -115,185 +99,262 @@ function render() {
   else if (state.view === "approvals") root.innerHTML = approvalsHtml(data);
   else if (state.view === "agents") root.innerHTML = agentsHtml(data);
   else root.innerHTML = sandboxHtml(data);
-  bindView(root);
+  bind(root);
 }
 
 function pipelineHtml(data) {
   const run = data.runs[0];
-  const stage = run?.stage || "";
-  const landed = run?.status === "landed";
-  const spec = stage === "need_spec_merge" || (run?.specPrs || []).length > 0;
+  const mode = state.demo || phase(run);
+  const step = mode === "landed" || (!state.demo && run?.status === "landed") || (!run && data.features.some((f) => f.status === "landed")) ? 4 : mode === "verify" ? 3 : mode === "plan" ? 2 : 1;
+  const total = data.features.length;
+  const landed = data.features.filter((f) => f.status === "landed").length;
+  const pct = total ? Math.round((landed / total) * 100) : step * 25;
   return `
-    <div class="board">
-      ${stageCard("Sanity", "Criteria and an observable contract.", on(stage, ["need_sanity"]))}
-      <div class="lanes">
-        ${lane("Implementor", "App tree. Blind clone.", on(stage, ["need_plan", "need_approval", "need_execute"]))}
-        ${lane("Tester", "tests/ only. Separate sandbox.", on(stage, ["need_plan", "need_approval", "need_execute"]))}
+    <div class="hero">
+      <div class="meter" style="flex:1">
+        <div class="bar ${state.demo ? "live" : ""}"><i style="width:${state.demo ? step * 25 : pct}%"></i></div>
+        <b>${state.demo ? `Step ${step}/4` : `${landed} / ${total}`}</b>
       </div>
-      ${stageCard("Verifier", "Merge both branches. Run the full suite.", on(stage, ["need_verify", "need_spec_merge"]))}
-      ${stageCard(landed ? "Landed on main" : spec ? "Spec PR loopback" : "Outcome", landed ? "Trailers are on the merge commit." : "A failing suite tightens the feature.", landed || spec)}
+      <button class="btn" id="replay" type="button">Replay</button>
     </div>
-    ${run ? runCard(run) : `<p class="empty">No run files yet. Features already on main are in the stream.</p>`}
-    <div class="split">
-      <div>${featureList(data.features.slice().reverse().slice(0, 6), false)}</div>
-      <div class="detail"><h2>Latest land</h2>${data.commits[0] ? trailerBlock(data.commits.find((commit) => commit.trailers.verifierResult) || data.commits[0]) : `<p class="empty">No Specstar trailers on this branch yet.</p>`}</div>
-    </div>`;
+    <div class="graph" data-mode="${mode}">
+      ${node("Sanity", tone("sanity", mode))}
+      <div class="flow ${mode === "landed" && !state.demo ? "quiet" : ""}"></div>
+      <div class="fork">
+        ${lane("Implementor", "app", tone("implementor", mode))}
+        ${lane("Tester", "tests/", tone("tester", mode))}
+      </div>
+      <div class="flow ${mode === "landed" && !state.demo ? "quiet" : ""}"></div>
+      ${node("Verifier", tone("verifier", mode))}
+      <div class="flow ${mode === "landed" && !state.demo ? "quiet" : ""}"></div>
+      ${node(mode === "spec" ? "Spec PR" : "main", tone("main", mode))}
+    </div>
+    <div class="strip">${[...data.features].reverse().slice(0, 6).map((feature, index) => featureRow(feature, data.features.indexOf(feature))).join("")}</div>`;
 }
 
 function featuresHtml(data) {
-  const feature = data.features[Math.min(state.selected, Math.max(0, data.features.length - 1))];
-  return `<div class="split"><div class="list">${featureList(data.features, true)}</div><div class="detail" id="feature-detail">${feature ? featureDetail(feature) : `<p class="empty">No features.</p>`}</div></div>`;
+  return `<div class="timeline">${[...data.features].reverse().map((feature) => {
+    const index = data.features.indexOf(feature);
+    const bits = feature.status === "landed" ? 4 : feature.status === "waiting" ? 2 : 1;
+    return `<button class="tick" data-feature="${index}">
+      <span class="led ${ledClass(feature.status)}"></span>
+      <b>${escapeHtml(feature.id)}</b>
+      <span class="title">${escapeHtml(feature.title)}</span>
+      <span class="segs">${[1, 2, 3, 4].map((n) => `<i class="${n <= bits ? "on" : ""}"></i>`).join("")}</span>
+      ${feature.landed ? shaButton(feature.landed.sha, feature.landed.short) : `<span class="sha">—</span>`}
+    </button>`;
+  }).join("")}</div>`;
 }
 
 function composeHtml() {
-  const preview = state.preview;
-  const coaching = !preview
-    ? `<p class="empty">Sanity reviews the draft as you type.</p>`
-    : `<div class="coaching ${preview.ok ? "ok" : "bad"}">${preview.ok ? "Clear enough to run." : "Not ready."}${preview.reasons?.length ? `<ul>${preview.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul>` : ""}</div>`;
   return `<form class="form" id="composer">
-    <label>Slug<input name="slug" placeholder="tag-filter" required /></label>
-    <label>Title<input name="title" placeholder="Filter items by tag" required /></label>
-    <label>Observable outcomes<textarea name="criteria" placeholder="One outcome per line. A reviewer can check each without reading the code."></textarea></label>
-    <label>Runtime contract<textarea name="contract" placeholder="Name a command, route, or return value in backticks."></textarea></label>
-    <label>Anchors<input name="anchors" placeholder="route:GET /items, cmd:specstar status" /></label>
-    <label>Supersedes<input name="supersedes" placeholder="0001, 0003" /></label>
-    ${coaching}
-    <div class="actions"><button class="btn" type="submit">Create and run</button></div>
+    <div class="meter"><div class="bar" id="ready"><i style="width:0%"></i></div><b id="ready-label">0%</b></div>
+    <div class="checks" id="checks">
+      ${["Title", "Outcomes", "Contract", "Anchors"].map((name) => `<span class="check" data-check="${name}"><i class="led idle"></i>${name}</span>`).join("")}
+    </div>
+    <label>Title<input name="title" placeholder="Filter by tag" /></label>
+    <label>Outcomes<textarea name="criteria" placeholder="One checkable outcome per line"></textarea></label>
+    <label>Contract<textarea name="contract" placeholder="\`node dist/cli.js status\` exits 0"></textarea></label>
+    <label>Anchors<input name="anchors" placeholder="cmd:specstar status" /></label>
+    <label>Supersedes<input name="supersedes" placeholder="0001" /></label>
+    <button class="btn" type="submit">Create</button>
   </form>`;
 }
 
 function approvalsHtml(data) {
-  const waiting = data.runs.filter((run) => run.status === "waiting" || run.status === "running");
-  const prs = data.specPrs;
-  return `
-    <p class="empty">Auto-merge when risk is at or below <strong>${escapeHtml(data.config.autoMergeMaxRisk)}</strong>, up to ${data.config.maxAutoRounds} rounds. Manual is the default.</p>
-    <div class="split">
-      <div>
-        <h2>Plans</h2>
-        ${waiting.length ? waiting.map((run) => `<article class="item"><div class="row"><h3>${escapeHtml(run.featureId)} ${escapeHtml(run.slug)}</h3>${pill(run.stage, "warn")}</div><p>${escapeHtml(mismatchText(run))}</p><div class="actions"><button class="btn" data-approve="${escapeHtml(run.id)}">Approve</button></div></article>`).join("") : `<p class="empty">Nothing is waiting at a gate.</p>`}
-        <h2>Spec PRs</h2>
-        ${prs.length ? prs.map((pr) => `<article class="item" data-pr="${escapeHtml(pr.featureId)}/${pr.n}"><div class="row"><h3>${escapeHtml(pr.head)}</h3>${pill(pr.risk, pr.risk === "high" ? "fail" : pr.risk === "medium" ? "warn" : "pass")}${pill(pr.state, pr.state === "merged" ? "pass" : "info")}</div><p>${escapeHtml(pr.target)}</p><p>${escapeHtml(pr.summary || "Verifier suggestion")}</p>${pr.state === "open" ? `<button class="btn" data-merge="${escapeHtml(pr.featureId)}/${pr.n}">Merge</button>` : ""}</article>`).join("") : `<p class="empty">No spec PRs.</p>`}
-      </div>
-      <div class="detail"><h2>Diff</h2><pre class="diff" id="approval-diff">${diffHtml(state.diff || "Select a spec PR to read the unified diff.")}</pre></div>
-    </div>`;
+  const waiting = data.runs.filter((run) => run.status === "waiting");
+  const open = data.specPrs.filter((pr) => pr.state === "open");
+  if (!waiting.length && !open.length) {
+    return `<div class="clear"><span class="led pass"></span><b>All clear</b></div>`;
+  }
+  return `<div class="cards">
+    ${waiting.map((run) => `<article class="card">
+      <div class="top"><span class="led run"></span><b>${escapeHtml(run.featureId)}</b>${pill(run.stage)}</div>
+      <button class="btn" data-approve="${escapeHtml(run.id)}">Approve</button>
+    </article>`).join("")}
+    ${data.specPrs.map((pr) => `<article class="card">
+      <div class="top"><span class="led ${pr.state === "merged" ? "pass" : "run"}"></span><b>${escapeHtml(pr.featureId)} · ${pr.n}</b>${pill(pr.state)}</div>
+      <div class="gauge">${["low", "medium", "high"].map((level) => `<i class="${rank(pr.risk) >= rank(level) ? `on ${level}` : ""}"></i>`).join("")}</div>
+      <div class="gauge-labels"><span>LOW</span><span>MED</span><span>HIGH</span></div>
+      ${pill(`auto ≤ ${data.config.autoMergeMaxRisk}`)}
+      <div class="actions"><button class="btn ghost" data-pr="${pr.featureId}/${pr.n}">Diff</button>${pr.state === "open" ? `<button class="btn" data-merge="${pr.featureId}/${pr.n}">Merge</button>` : ""}</div>
+    </article>`).join("")}
+  </div>`;
 }
 
 function agentsHtml(data) {
   return `<div class="agents">${["sanity", "implementor", "tester", "verifier"].map((name) => {
     const agent = data.config.agents[name];
-    const history = data.promptHistory[name] || [];
-    const draft = state.prompts[name] ?? "";
-    return `<article class="card agent" data-agent="${name}">
-      <h3>${name}</h3>
-      <label>Model<input data-model value="${escapeHtml(agent.model)}" /></label>
-      <label>Runner<select data-runner>${["scripted", "claude", "codex", "opencode"].map((runner) => `<option ${runner === agent.runner ? "selected" : ""}>${runner}</option>`).join("")}</select></label>
-      <div class="actions"><button class="btn ghost" data-save-agent="${name}">Save model</button></div>
-      <label>Prompt<textarea data-prompt placeholder="Loading prompt…">${escapeHtml(draft)}</textarea></label>
-      <div class="actions"><button class="btn" data-save-prompt="${name}">Commit prompt</button></div>
-      <ul class="history">${history.slice(0, 5).map((entry) => `<li><span class="sha">${escapeHtml(entry.short)}</span> ${escapeHtml(entry.subject)} ${entry.features.length ? `· features ${escapeHtml(entry.features.join(", "))}` : ""}</li>`).join("") || "<li>No prompt commits yet.</li>"}</ul>
+    const latest = (data.promptHistory[name] || [])[0];
+    return `<article class="agent">
+      <div class="top"><h3>${name}</h3><span class="led pass"></span></div>
+      <div>${pill(agent.runner)} ${pill(agent.model)}</div>
+      <div class="bar"><i style="width:${latest ? 100 : 20}%"></i></div>
+      ${latest ? shaButton(latest.sha, latest.short) : ""}
+      <button class="btn ghost" data-prompt="${name}">Edit prompt</button>
     </article>`;
   }).join("")}</div>`;
 }
 
 function sandboxHtml(data) {
-  const box = data.sandbox;
-  return `<div class="split">
-    <div class="card">
-      <h3>Mode</h3>
-      <p>${pill(box.requested, "info")} requested &nbsp; ${pill(box.effective, box.effective === "docker" ? "pass" : "warn")} effective</p>
-      <p>${escapeHtml(box.fallbackReason || "Docker can run the sandbox image.")}</p>
-      <h3>Blind clone</h3>
-      <ul>${box.blindness.map((line) => `<li><code>${escapeHtml(line)}</code></li>`).join("")}</ul>
-      <h3>docker run</h3>
-      <pre class="command">${escapeHtml(box.commands.scripted.join(" "))}</pre>
-      <p class="empty">One mount, the agent clone at <code>/work</code>. The host repository and the Docker socket are not mounted.</p>
+  const local = data.sandbox.effective !== "docker";
+  const cmd = data.sandbox.commands.scripted.join(" ");
+  return `<div class="sand">
+    <div class="big"><span class="led ${local ? "run" : "pass"}"></span><b>${local ? "Local" : "Docker"}</b></div>
+    <div class="splitbar" aria-label="Ownership"><span class="app">app</span><span class="tests">tests</span></div>
+    <div class="checks">
+      <span class="pill"><i class="led pass"></i> --no-local</span>
+      <span class="pill"><i class="led pass"></i> no origin</span>
+      <span class="pill"><i class="led pass"></i> /work</span>
     </div>
-    <div class="card">
-      <h3>Ownership</h3>
-      <table class="bounds"><thead><tr><th>Path</th><th>Owner</th><th>Rule</th></tr></thead><tbody>
-        ${box.boundaries.map((item) => `<tr><td><code>${escapeHtml(item.path)}</code></td><td>${escapeHtml(item.owner)}</td><td>${escapeHtml(item.rule)}</td></tr>`).join("")}
-      </tbody></table>
-    </div>
+    <button class="chip" id="docker-cmd" type="button">${escapeHtml(cmd.slice(0, 42))}…</button>
   </div>`;
 }
 
-function bindView(root) {
-  root.querySelectorAll("[data-feature]").forEach((node) => {
-    node.addEventListener("click", async () => {
-      state.selected = Number(node.dataset.feature);
-      const feature = state.overview.features[state.selected];
-      state.diff = feature?.landed ? await loadDiff(`/api/features/${feature.id}/diff`) : "";
-      render();
-    });
-  });
+function bind(root) {
+  root.querySelectorAll("[data-sha]").forEach((node) => node.addEventListener("click", (event) => {
+    event.stopPropagation();
+    copy(node.dataset.sha);
+  }));
+  root.querySelectorAll("[data-feature]").forEach((node) => node.addEventListener("click", () => openFeature(Number(node.dataset.feature))));
+  root.querySelector("#replay")?.addEventListener("click", replay);
   root.querySelectorAll("[data-approve]").forEach((node) => node.addEventListener("click", () => act(node, () => fetch(`/api/runs/${node.dataset.approve}/approve`, { method: "POST" }))));
   root.querySelectorAll("[data-merge]").forEach((node) => node.addEventListener("click", () => act(node, () => fetch(`/api/spec-prs/${node.dataset.merge}/merge`, { method: "POST" }))));
-  root.querySelectorAll("[data-pr]").forEach((node) => node.addEventListener("click", async () => {
-    state.diff = await loadDiff(`/api/spec-prs/${node.dataset.pr}/diff`);
-    const slot = document.getElementById("approval-diff");
-    if (slot) slot.innerHTML = diffHtml(state.diff);
-  }));
+  root.querySelectorAll("[data-pr]").forEach((node) => node.addEventListener("click", () => openDiff(`/api/spec-prs/${node.dataset.pr}/diff`)));
+  root.querySelectorAll("[data-prompt]").forEach((node) => node.addEventListener("click", () => openPrompt(node.dataset.prompt)));
+  root.querySelector("#docker-cmd")?.addEventListener("click", () => {
+    openSheet("docker run", `<pre class="diff">${escapeHtml(state.data.sandbox.commands.scripted.join(" "))}</pre>`);
+  });
   const form = root.querySelector("#composer");
   if (form) {
-    form.addEventListener("input", () => preview(form));
+    const paint = () => paintReadiness(form);
+    form.addEventListener("input", paint);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const body = formBody(form);
       await act(form.querySelector("button"), () => fetch("/api/features", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slug: body.slug, title: body.title, body: state.preview?.markdown, supersedes: body.supersedes, start: true }),
+        body: JSON.stringify({ ...body, body: state.preview?.markdown, start: true }),
       }));
       show("pipeline");
     });
-    preview(form);
+    paint();
   }
-  root.querySelectorAll("[data-agent]").forEach(async (card) => {
-    const name = card.dataset.agent;
-    if (state.prompts[name] === undefined) {
-      const response = await fetch(`/api/agents/${name}/prompt`);
-      const body = await response.json();
-      state.prompts[name] = body.content || "";
-      const area = card.querySelector("[data-prompt]");
-      if (area && !area.value) area.value = state.prompts[name];
-    }
-    card.querySelector("[data-save-agent]").addEventListener("click", () => act(card.querySelector("[data-save-agent]"), () => fetch(`/api/agents/${name}`, {
-      method: "PATCH",
+}
+
+function replay() {
+  const order = ["sanity", "plan", "verify", "spec", "landed"];
+  let i = 0;
+  state.demo = order[0];
+  render();
+  const timer = setInterval(() => {
+    i += 1;
+    if (i >= order.length) {
+      clearInterval(timer);
+      state.demo = null;
+    } else state.demo = order[i];
+    if (state.view === "pipeline") render();
+  }, 900);
+}
+
+async function openFeature(index) {
+  state.selected = index;
+  state.tab = "spec";
+  const feature = state.data.features[index];
+  const diff = feature.landed ? (await load(`/api/features/${feature.id}/diff`)).diff : "";
+  drawFeature(feature, diff);
+}
+
+function drawFeature(feature, diff) {
+  const t = feature.landed?.trailers || {};
+  const tabs = ["spec", "trailers", "diff"].map((name) => `<button class="${state.tab === name ? "on" : ""}" data-tab="${name}">${name}</button>`).join("");
+  const body = state.tab === "trailers"
+    ? `<div class="kv">
+        ${kv("Feature", t.feature)}
+        ${kv("Revision", t.featureRevision)}
+        ${kv("Prompts", t.promptsCommit)}
+        ${kv("Run", t.specstarRun)}
+        ${kv("Implementor", t.implementorModel)}
+        ${kv("Tester", t.testerModel)}
+        ${kv("Verifier", t.verifierResult)}
+      </div>`
+    : state.tab === "diff"
+      ? `<pre class="diff">${diffHtml(diff || "—")}</pre>`
+      : `<div class="md">${markdown(feature.markdown)}</div>`;
+  openSheet(`${feature.id}  ${feature.title}`, `<div class="tabs">${tabs}</div>${body}`);
+  document.querySelectorAll("[data-tab]").forEach((node) => node.addEventListener("click", () => {
+    state.tab = node.dataset.tab;
+    drawFeature(feature, diff);
+  }));
+}
+
+async function openDiff(url) {
+  const body = await load(url);
+  openSheet("Diff", `<pre class="diff">${diffHtml(body.diff || "—")}</pre>`);
+}
+
+async function openPrompt(name) {
+  const body = await load(`/api/agents/${name}/prompt`);
+  document.getElementById("modal").hidden = false;
+  document.getElementById("modal").innerHTML = `<form class="dialog">
+    <h2>${escapeHtml(name)}</h2>
+    <textarea name="content">${escapeHtml(body.content || "")}</textarea>
+    <div class="pills" style="margin-top:12px">
+      <button class="btn" type="submit">Commit</button>
+      <button class="btn ghost" type="button" data-close>Close</button>
+    </div>
+  </form>`;
+  const form = document.querySelector("#modal form");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await act(form.querySelector(".btn"), () => fetch(`/api/agents/${name}/prompt`, {
+      method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: card.querySelector("[data-model]").value, runner: card.querySelector("[data-runner]").value }),
-    })));
-    card.querySelector("[data-save-prompt]").addEventListener("click", () => act(card.querySelector("[data-save-prompt]"), async () => {
-      const content = card.querySelector("[data-prompt]").value;
-      const response = await fetch(`/api/agents/${name}/prompt`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content }),
-      });
-      state.prompts[name] = content;
-      return response;
+      body: JSON.stringify({ content: new FormData(form).get("content") }),
     }));
+    closeModal();
   });
 }
 
-async function preview(form) {
+function openSheet(title, body) {
+  const drawer = document.getElementById("drawer");
+  drawer.hidden = false;
+  drawer.innerHTML = `<div class="sheet"><div class="pills" style="justify-content:space-between"><h2>${escapeHtml(title)}</h2><button class="btn ghost" data-close>Close</button></div>${body}</div>`;
+}
+function closeDrawer() { document.getElementById("drawer").hidden = true; }
+function closeModal() { document.getElementById("modal").hidden = true; }
+
+function paintReadiness(form) {
   const body = formBody(form);
-  const response = await fetch("/api/features/preview", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+  const flags = {
+    Title: body.title.trim().length > 1,
+    Outcomes: body.criteria.join(" ").trim().length > 20,
+    Contract: /`[^`]+`|\b(exit|returns|prints|GET|command)\b/i.test(body.contract.join(" ")),
+    Anchors: body.anchors.length > 0,
+  };
+  const score = Object.values(flags).filter(Boolean).length;
+  form.querySelector("#ready i").style.width = `${score * 25}%`;
+  form.querySelector("#ready-label").textContent = `${score * 25}%`;
+  form.querySelectorAll("[data-check]").forEach((node) => {
+    node.querySelector(".led").className = `led ${flags[node.dataset.check] ? "pass" : "idle"}`;
   });
-  state.preview = await response.json();
-  const slot = form.querySelector(".coaching");
-  if (!slot) return;
-  slot.className = `coaching ${state.preview.ok ? "ok" : "bad"}`;
-  slot.innerHTML = `${state.preview.ok ? "Clear enough to run." : "Not ready."}${state.preview.reasons?.length ? `<ul>${state.preview.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul>` : ""}`;
+  clearTimeout(paintReadiness.timer);
+  paintReadiness.timer = setTimeout(async () => {
+    const response = await fetch("/api/features/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    state.preview = await response.json();
+  }, 200);
 }
 
 function formBody(form) {
   const data = new FormData(form);
   const lines = (name) => String(data.get(name) || "").split("\n").map((line) => line.trim()).filter(Boolean);
   return {
-    slug: String(data.get("slug") || ""),
+    slug: slugify(String(data.get("title") || "feature")),
     title: String(data.get("title") || ""),
     criteria: lines("criteria"),
     contract: lines("contract"),
@@ -302,118 +363,97 @@ function formBody(form) {
   };
 }
 
+function node(title, kind) {
+  return `<div class="node ${kind}"><div class="top">${glyph(kind)}<b>${title}</b></div><em>${label(kind)}</em><div class="bar ${kind === "run" ? "live" : ""}"><i style="width:${kind === "pass" ? 100 : kind === "run" ? 55 : 8}%"></i></div></div>`;
+}
+function lane(title, hint, kind) {
+  return `<div class="lane ${kind}">${glyph(kind)}<b>${title}</b><span>${hint}</span></div>`;
+}
+function glyph(kind) {
+  if (kind === "run") return `<span class="spin"></span><span class="led run"></span>`;
+  if (kind === "fail") return `<span class="led fail"></span>`;
+  if (kind === "pass") return `<span class="led pass"></span>`;
+  return `<span class="led idle"></span>`;
+}
+function label(kind) {
+  return kind === "run" ? "running" : kind === "fail" ? "failed" : kind === "pass" ? "pass" : "idle";
+}
+function tone(name, mode) {
+  const order = ["sanity", "plan", "verify", "spec", "landed"];
+  const here = order.indexOf(mode);
+  const mine = name === "sanity" ? 0 : name === "implementor" || name === "tester" ? 1 : name === "verifier" ? 2 : 4;
+  if (mode === "landed") return "pass";
+  if (mode === "spec" && name === "main") return "run";
+  if (mine < here) return "pass";
+  if (mine === here) return "run";
+  return "idle";
+}
+function phase(run) {
+  if (!run || run.status === "landed") return "landed";
+  if (run.status === "failed") return "verify";
+  if (run.stage === "need_verify" || run.stage === "need_spec_merge") return run.stage === "need_spec_merge" ? "spec" : "verify";
+  if (run.stage === "need_execute" || run.stage === "need_plan" || run.stage === "need_approval") return "plan";
+  return "sanity";
+}
+function featureRow(feature) {
+  const bits = feature.status === "landed" ? 4 : feature.status === "waiting" ? 3 : 1;
+  return `<button class="row" data-feature="${state.data.features.indexOf(feature)}">
+    <span class="led ${ledClass(feature.status)}"></span>
+    <b>${escapeHtml(feature.id)}</b>
+    <span class="title">${escapeHtml(feature.title)}</span>
+    <span class="segs">${[1, 2, 3, 4].map((n) => `<i class="${n <= bits ? "on" : ""}"></i>`).join("")}</span>
+    ${feature.landed ? shaButton(feature.landed.sha, feature.landed.short) : `<span class="sha">—</span>`}
+  </button>`;
+}
+function ledClass(status) {
+  if (status === "landed") return "pass";
+  if (status === "failed") return "fail";
+  if (status === "waiting") return "run";
+  return "idle";
+}
+function shaButton(full, short) {
+  const chip = String(short || full || "").replace(/\s+/g, "").slice(0, 7);
+  return `<span class="sha" data-sha="${escapeHtml(String(full || "").trim())}" title="${escapeHtml(String(full || "").trim())}">${escapeHtml(chip)}</span>`;
+}
+function pill(text) { return `<span class="pill">${escapeHtml(text)}</span>`; }
+function rank(level) { return { low: 1, medium: 2, high: 3 }[level] || 0; }
+function kv(name, value) { return `<span>${name}</span><b>${escapeHtml(value || "—")}</b>`; }
+function bindSha(root) {
+  root?.querySelectorAll("[data-sha]").forEach((node) => node.addEventListener("click", (event) => {
+    event.stopPropagation();
+    copy(node.dataset.sha);
+  }));
+}
+function copy(value) { navigator.clipboard?.writeText(value).catch(() => {}); }
+async function load(url) {
+  const response = await fetch(url);
+  return response.json();
+}
 async function act(button, request) {
-  if (state.busy) return;
-  state.busy = true;
   if (button) button.disabled = true;
   try {
     const response = await request();
-    const body = await response.json();
-    if (!response.ok) note(body.error || "request failed");
+    if (!response.ok) {
+      const body = await response.json();
+      openSheet("Error", `<p>${escapeHtml(body.error || "failed")}</p>`);
+    }
     await refresh();
-  } catch (error) {
-    note(error instanceof Error ? error.message : String(error));
   } finally {
-    state.busy = false;
     if (button) button.disabled = false;
   }
 }
-
-async function loadDiff(url) {
-  const response = await fetch(url);
-  const body = await response.json();
-  return body.diff || body.error || "";
+function slugify(title) {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "feature";
 }
-
-function featureList(features, clickable) {
-  if (!features.length) return `<p class="empty">No feature files.</p>`;
-  return `<div class="list">${features.map((feature, index) => {
-    const realIndex = state.overview.features.indexOf(feature);
-    return `<button class="item ${clickable && realIndex === state.selected ? "selected" : ""}" ${clickable ? `data-feature="${realIndex}"` : ""}>
-      <div class="row"><h3>${escapeHtml(feature.id)} ${escapeHtml(feature.title)}</h3>${pill(feature.status, feature.status === "landed" ? "pass" : feature.status === "failed" ? "fail" : "info")}</div>
-      <p>supersedes ${escapeHtml(feature.supersedes.join(", ") || "—")} · <span class="sha">${escapeHtml(feature.landed?.short || "no land commit")}</span></p>
-    </button>`;
-  }).join("")}</div>`;
-}
-
-function featureDetail(feature) {
-  const trailers = feature.landed?.trailers || {};
-  return `<h2>${escapeHtml(feature.title)}</h2>
-    <div class="kv">
-      <span>Status</span><b>${escapeHtml(feature.status)}</b>
-      <span>Path</span><b>${escapeHtml(feature.path)}</b>
-      <span>Revision</span><b>${feature.revision}</b>
-      <span>Supersedes</span><b>${escapeHtml(feature.supersedes.join(", ") || "—")}</b>
-      <span>Landed</span><b class="sha">${escapeHtml(feature.landed?.sha || "—")}</b>
-      <span>Feature</span><b>${escapeHtml(trailers.feature || "—")}</b>
-      <span>Feature-Revision</span><b>${escapeHtml(trailers.featureRevision || "—")}</b>
-      <span>Prompts-Commit</span><b class="sha">${escapeHtml(trailers.promptsCommit || "—")}</b>
-      <span>Specstar-Run</span><b>${escapeHtml(trailers.specstarRun || "—")}</b>
-      <span>Implementor-Model</span><b>${escapeHtml(trailers.implementorModel || "—")}</b>
-      <span>Tester-Model</span><b>${escapeHtml(trailers.testerModel || "—")}</b>
-      <span>Verifier-Result</span><b>${escapeHtml(trailers.verifierResult || "—")}</b>
-    </div>
-    <div class="md">${markdown(feature.markdown)}</div>
-    <h3>Commit diff</h3>
-    <pre class="diff">${diffHtml(state.diff || "Open this feature to load the land diff.")}</pre>`;
-}
-
-function trailerBlock(commit) {
-  const t = commit.trailers;
-  return `<p class="sha">${escapeHtml(commit.sha)}</p><p>${escapeHtml(commit.subject)}</p><div class="kv">
-    <span>Feature</span><b>${escapeHtml(t.feature || "—")}</b>
-    <span>Feature-Revision</span><b>${escapeHtml(t.featureRevision || "—")}</b>
-    <span>Prompts-Commit</span><b class="sha">${escapeHtml(t.promptsCommit || "—")}</b>
-    <span>Specstar-Run</span><b>${escapeHtml(t.specstarRun || "—")}</b>
-    <span>Implementor-Model</span><b>${escapeHtml(t.implementorModel || "—")}</b>
-    <span>Tester-Model</span><b>${escapeHtml(t.testerModel || "—")}</b>
-    <span>Verifier-Result</span><b>${escapeHtml(t.verifierResult || "—")}</b>
-  </div>`;
-}
-
-function runCard(run) {
-  return `<article class="card"><h3>${escapeHtml(run.id)}</h3><p>${escapeHtml(run.featureId)} ${escapeHtml(run.slug)} · ${escapeHtml(run.status)} · ${escapeHtml(run.stage)} · round ${run.round}</p><p>${escapeHtml(mismatchText(run))}</p></article>`;
-}
-
-function mismatchText(run) {
-  if (!run.anchorMismatch) return "Plans have not been recorded.";
-  if (run.anchorMismatch.match) return "Implementor and tester anchors match.";
-  return `Anchor mismatch. Implementor only: ${run.anchorMismatch.onlyImplementor.join(", ") || "—"}. Tester only: ${run.anchorMismatch.onlyTester.join(", ") || "—"}.`;
-}
-
-function stageCard(title, copy, active) {
-  return `<article class="card ${active ? "on" : ""}"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(copy)}</p></article>`;
-}
-function lane(title, copy, active) {
-  return `<div class="lane ${active ? "on" : ""}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(copy)}</span></div>`;
-}
-function on(stage, names) { return names.includes(stage); }
-
-function pill(text, tone) {
-  return `<span class="pill ${tone || ""}">${escapeHtml(String(text))}</span>`;
-}
-
 function markdown(source) {
-  const lines = String(source).replace(/^---[\s\S]*?\n---\n?/, "").split("\n");
-  const html = [];
-  let list = false;
-  const close = () => { if (list) { html.push("</ul>"); list = false; } };
-  for (const line of lines) {
-    if (line.startsWith("### ")) { close(); html.push(`<h3>${inline(line.slice(4))}</h3>`); }
-    else if (line.startsWith("## ")) { close(); html.push(`<h2>${inline(line.slice(3))}</h2>`); }
-    else if (line.startsWith("# ")) { close(); html.push(`<h1>${inline(line.slice(2))}</h1>`); }
-    else if (line.startsWith("- ")) {
-      if (!list) { html.push("<ul>"); list = true; }
-      html.push(`<li>${inline(line.slice(2))}</li>`);
-    } else if (!line.trim()) close();
-    else { close(); html.push(`<p>${inline(line)}</p>`); }
-  }
-  close();
-  return html.join("");
+  return String(source).replace(/^---[\s\S]*?\n---\n?/, "").split("\n").map((line) => {
+    if (line.startsWith("## ")) return `<h2>${inline(line.slice(3))}</h2>`;
+    if (line.startsWith("# ")) return `<h1>${inline(line.slice(2))}</h1>`;
+    if (line.startsWith("- ")) return `<p>• ${inline(line.slice(2))}</p>`;
+    return line.trim() ? `<p>${inline(line)}</p>` : "";
+  }).join("");
 }
-function inline(text) {
-  return escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>");
-}
+function inline(text) { return escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>"); }
 function diffHtml(text) {
   return String(text).split("\n").map((line) => {
     const kind = line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "del" : line.startsWith("@@") ? "hunk" : "";
@@ -422,20 +462,4 @@ function diffHtml(text) {
 }
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
-function pushEvent(name, data) {
-  state.events.unshift({ name, data });
-  state.events = state.events.slice(0, 40);
-  const list = document.getElementById("events");
-  list.innerHTML = state.events.map((event) => `<li><strong>${escapeHtml(event.name)}</strong><div class="mono">${escapeHtml(clipJson(event.data))}</div></li>`).join("");
-}
-function clipJson(data) {
-  const text = typeof data === "string" ? data : JSON.stringify(safeJson(data));
-  return text.length > 240 ? `${text.slice(0, 240)}…` : text;
-}
-function safeJson(data) {
-  try { return JSON.parse(data); } catch { return data; }
-}
-function note(message) {
-  pushEvent("error", message);
 }

@@ -269,8 +269,9 @@ async function readProvenance(repo: string): Promise<ProvenanceCommit[]> {
   const commits: ProvenanceCommit[] = [];
   for (const record of result.stdout.split("\x1e")) {
     if (!record.trim()) continue;
-    const [sha, subject, body] = record.split("\x1f");
-    if (!sha) continue;
+    const [rawSha, subject, body] = record.split("\x1f");
+    const sha = (rawSha ?? "").trim();
+    if (!/^[0-9a-f]{7,}$/i.test(sha)) continue;
     const trailers = parseTrailers(`${subject ?? ""}\n${body ?? ""}`);
     if (!trailers.feature && !trailers.verifierResult && !trailers.promptsCommit) continue;
     commits.push({
