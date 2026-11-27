@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { blindClone, type BlindClone } from "./blind.js";
+import { commitWorktree, diffAgainstCommit, exportAgentTree, type AgentTree } from "./worktree.js";
 import {
   AGENT_NAMES,
   defaultConfig,
@@ -24,7 +24,6 @@ import {
 } from "./feature.js";
 import {
   branchName,
-  commitAll,
   commitPaths,
   ensureIdentity,
   git,
@@ -33,8 +32,7 @@ import {
   listRefs,
   porcelain,
   promptsCommit,
-  remoteList,
-  showRefs,
+  revParse,
   updateRef,
 } from "./git.js";
 import { runBlackboxSuite, type SuiteResult } from "./manifest.js";
@@ -43,11 +41,10 @@ import {
   checkSupersedes,
   checkTesterPaths,
   ownershipError,
-  pathsFromNameStatus,
 } from "./ownership.js";
 import { DEFAULT_PROMPTS } from "./prompts.js";
 import { composePrompt, createRunner, type AgentResult, type PhaseName } from "./runners.js";
-import { createSandbox, dockerAvailable, type Sandbox } from "./sandbox.js";
+import { createSandbox, DOCKER_REQUIRED, dockerAvailable, unsafeLocalRequested, warnUnsafeLocal, type Sandbox } from "./sandbox.js";
 import { nowIso, shortId, SpecstarError, writeJson } from "./util.js";
 
 export interface CloneRecord {
@@ -126,7 +123,7 @@ export type Emit = (type: string, data: unknown) => void;
 
 const RISK_RANK: Record<"none" | Risk, number> = { none: 0, low: 1, medium: 2, high: 3 };
 
-export async function initRepo(repo: string, opts: { force?: boolean } = {}): Promise<{ commit: string; created: boolean }> {
+export async function initRepo(repo: string, opts: { force?: boolean; sample?: boolean } = {}): Promise<{ commit: string; created: boolean }> {
   await mkdir(repo, { recursive: true });
   await mkdir(join(repo, ".specstar"), { recursive: true });
   if (!(await hasGit(repo))) {
@@ -147,10 +144,17 @@ export async function initRepo(repo: string, opts: { force?: boolean } = {}): Pr
   for (const name of AGENT_NAMES) {
     await writeFile(join(repo, ".specstar", "prompts", `${name}.md`), DEFAULT_PROMPTS[name]);
   }
+  const paths = [".specstar/config.toml", ".gitignore", ...AGENT_NAMES.map((name) => `.specstar/prompts/${name}.md`)];
+  if (opts.sample !== false) {
+    const { SAMPLE_FEATURE, SAMPLE_FEATURE_PATH } = await import("./sample-feature.js");
+    await mkdir(join(repo, "features"), { recursive: true });
+    await writeFile(join(repo, SAMPLE_FEATURE_PATH), SAMPLE_FEATURE);
+    paths.push(SAMPLE_FEATURE_PATH);
+  }
   await ensureGitignore(repo);
   const commit = await commitPaths(
     repo,
-    [".specstar/config.toml", ".gitignore", ...AGENT_NAMES.map((name) => `.specstar/prompts/${name}.md`)],
+    paths,
     "specstar: initialize prompts and config\n",
   );
   return { commit, created: true };
@@ -211,7 +215,7 @@ export async function launchFeature(
     const feature = await loadFeature(repo, featureId);
     const prompts = await promptsCommit(repo);
     if (!prompts) throw new SpecstarError("prompts are not committed", "prompts_missing");
-    const created = newRun(feature, config, prompts);
+    const created = newRun(feature, await withEffectiveAgents(config), prompts);
     await saveRun(repo, created);
     emitEvent(created, "run.started", { featureId, round: created.round }, opts.emit);
     return created;
@@ -415,25 +419,27 @@ async function acceptAgentCommit(
   clone: CloneRecord,
   emit?: Emit,
 ): Promise<boolean> {
-  if (clone.head === clone.base) {
+  const changes = await diffAgainstCommit(repo, clone.base, clone.path);
+  if (changes.length === 0) {
     return failRun(repo, run, {
       code: "agent_empty",
-      message: `${agent} produced no commits for feature ${feature.id}`,
+      message: `${agent} produced no changes for feature ${feature.id}`,
     }, emit);
   }
-  const statuses = (await git(clone.path, ["diff", "--name-status", clone.base, clone.head])).stdout
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter(Boolean);
-  const paths = pathsFromNameStatus(statuses);
+  const paths = changes.map((change) => change.path);
+  const statuses = changes.map((change) => `${change.status}\t${change.path}`);
+  const rules = (await loadConfig(repo)).ownership;
   const violations =
-    agent === "implementor" ? checkImplementorPaths(paths) : checkTesterPaths(paths);
+    agent === "implementor"
+      ? checkImplementorPaths(paths, rules.implementorForbidden)
+      : checkTesterPaths(paths, rules.testerRoot);
   if (agent === "tester" && violations.length === 0) {
     violations.push(
       ...(await checkSupersedes({
-        repo: clone.path,
+        repo,
         baseSha: clone.base,
-        headSha: clone.head,
+        headSha: clone.base,
+        headRoot: clone.path,
         statuses,
         featureId: feature.id,
         supersedes: feature.supersedes,
@@ -452,7 +458,14 @@ async function acceptAgentCommit(
     agent === "implementor"
       ? `refs/specstar/impl/${feature.id}/${run.round}`
       : `refs/specstar/test/${feature.id}/${run.round}`;
-  await git(repo, ["fetch", "--no-tags", clone.path, `+HEAD:${ref}`]);
+  const sha = await commitWorktree(
+    repo,
+    clone.base,
+    clone.path,
+    `specstar: ${agent} ${feature.id}\n`,
+  );
+  await updateRef(repo, ref, sha);
+  clone.head = sha;
   if (agent === "implementor") run.implRef = ref;
   else run.testRef = ref;
   await saveRun(repo, run);
@@ -467,48 +480,46 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
   const config = await loadConfig(repo);
   const feature = await loadFeature(repo, run.featureId);
   run.revision = feature.revision;
-  const dest = join(repo, ".specstar", "work", run.id, `verify-r${run.round}`);
-  const cloned = await blindClone(repo, dest, config.baseBranch);
   const port = await allocatePort();
-  const selection = await selectSandbox(config);
+  const selection = await selectSandbox();
   emitEvent(run, "sandbox.selected", { agent: "verifier", phase: "verify", ...selection, port }, emit);
-  await git(dest, ["fetch", "--no-tags", repo, `${run.implRef}:${run.implRef}`]);
-  await git(dest, ["fetch", "--no-tags", repo, `${run.testRef}:${run.testRef}`]);
-  const implMerge = await git(dest, ["merge", "--no-ff", "--no-edit", "-m", `specstar: merge implementor ${feature.id}`, run.implRef], {
-    allowFail: true,
-  });
-  if (implMerge.code !== 0) {
-    await git(dest, ["merge", "--abort"], { allowFail: true });
+  const base = await revParse(repo, config.baseBranch);
+  const implSha = await revParse(repo, run.implRef);
+  const testSha = await revParse(repo, run.testRef);
+  const implMerged = await mergeCommits(repo, base, implSha, `specstar: merge implementor ${feature.id}`);
+  if (!implMerged) {
     return failRun(repo, run, {
       code: "branch_overlap",
-      message: `implementor branch did not merge cleanly: ${implMerge.stderr.trim()}`,
+      message: "implementor tree did not merge cleanly",
     });
   }
-  const testMerge = await git(dest, ["merge", "--no-ff", "--no-edit", "-m", `specstar: merge tester ${feature.id}`, run.testRef], {
-    allowFail: true,
-  });
-  if (testMerge.code !== 0) {
-    await git(dest, ["merge", "--abort"], { allowFail: true });
+  const testMerged = await mergeCommits(repo, implMerged, testSha, `specstar: merge tester ${feature.id}`);
+  if (!testMerged) {
     return failRun(repo, run, {
       code: "branch_overlap",
-      message: `tester branch did not merge cleanly: ${testMerge.stderr.trim()}`,
+      message: "tester tree did not merge cleanly",
     });
   }
+  const dest = join(repo, ".specstar", "work", run.id, `verify-r${run.round}`);
+  const exported = await exportAgentTree(repo, testMerged, dest);
   await mkdir(join(dest, "features"), { recursive: true });
   await writeFile(join(dest, feature.path), feature.markdown);
-  await git(dest, ["add", "--", feature.path]);
-  const staged = await git(dest, ["status", "--porcelain", "--", feature.path]);
-  if (staged.stdout.trim()) {
-    await git(dest, ["commit", "-m", `specstar: include feature ${feature.id}\n\nFeature: ${feature.id}\n`]);
-  }
-  const candidate = (await headSha(dest))!;
+  const featureChanges = await diffAgainstCommit(repo, testMerged, dest);
+  const candidate = featureChanges.length
+    ? await commitWorktree(
+        repo,
+        testMerged,
+        dest,
+        `specstar: include feature ${feature.id}\n\nFeature: ${feature.id}\n`,
+      )
+    : testMerged;
   const suite = await runBlackboxSuite(dest, config.testTimeoutMs);
   run.testRuns.push({ round: run.round, ok: suite.ok, output: suite.output.slice(0, 8000) });
   const cloneRecord = await rememberClone(run, {
     agent: "verifier",
     phase: "verify",
     round: run.round,
-    cloned,
+    tree: exported,
     head: candidate,
     sandboxMode: selection.mode,
     sandboxPort: port,
@@ -521,6 +532,8 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
       cloneDir: dest,
       dockerAvailable: selection.dockerAvailable,
       fallbackReason: selection.fallbackReason,
+      network: config.network,
+      egressHosts: config.egressHosts,
     });
     const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
     cloneRecord.echoedPort = verdict.sandboxPort;
@@ -531,7 +544,7 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
       );
     }
     const verifyRef = `refs/specstar/verify/${feature.id}/${run.round}`;
-    await git(repo, ["fetch", "--no-tags", dest, `+${candidate}:${verifyRef}`]);
+    await updateRef(repo, verifyRef, candidate);
     run.verifyRef = verifyRef;
     cloneRecord.head = candidate;
     await land(repo, run, feature, verifyRef, emit);
@@ -544,6 +557,8 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
     cloneDir: dest,
     dockerAvailable: selection.dockerAvailable,
     fallbackReason: selection.fallbackReason,
+    network: config.network,
+    egressHosts: config.egressHosts,
   });
   const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
   cloneRecord.echoedPort = verdict.sandboxPort;
@@ -682,10 +697,10 @@ async function runAgent(
 ): Promise<{ result: AgentResult; clone: CloneRecord }> {
   const config = await loadConfig(repo);
   const feature = await loadFeature(repo, run.featureId);
-  const dest = join(repo, ".specstar", "work", run.id, `${phase}-${agent}-r${run.round}`);
-  const cloned = await blindClone(repo, dest, config.baseBranch);
   const chosenPort = port ?? (await allocatePort());
-  const selection = await selectSandbox(config);
+  const selection = await selectSandbox();
+  const dest = join(repo, ".specstar", "work", run.id, `${phase}-${agent}-r${run.round}`);
+  const tree = await exportAgentTree(repo, await revParse(repo, config.baseBranch), dest);
   emitEvent(
     run,
     "sandbox.selected",
@@ -698,11 +713,11 @@ async function runAgent(
     cloneDir: dest,
     dockerAvailable: selection.dockerAvailable,
     fallbackReason: selection.fallbackReason,
+    network: config.network,
+    egressHosts: config.egressHosts,
+    remote: remoteFor(config, run.runners[agent]),
   });
   const result = await runPreparedAgent(repo, run, feature, agent, phase, sandbox);
-  if (phase === "execute") {
-    await commitAll(dest, `specstar: ${agent} workspace for ${feature.id}`);
-  }
   if (result.sandboxPort && result.sandboxPort !== String(chosenPort)) {
     throw new SpecstarError(
       `sandbox port mismatch for ${agent}: injected ${chosenPort}, process saw ${result.sandboxPort}`,
@@ -713,8 +728,8 @@ async function runAgent(
     agent,
     phase,
     round: run.round,
-    cloned,
-    head: (await headSha(dest)) ?? cloned.base,
+    tree,
+    head: tree.base,
     sandboxMode: selection.mode,
     sandboxPort: chosenPort,
     echoedPort: result.sandboxPort,
@@ -738,8 +753,8 @@ async function runPreparedAgent(
   const request = {
     agent,
     phase,
-    model: config.agents[agent].model,
-    runner: config.agents[agent].runner,
+    model: run.models[agent],
+    runner: run.runners[agent],
     prompt,
     featureId: feature.id,
     featureMarkdown: feature.markdown,
@@ -750,7 +765,7 @@ async function runPreparedAgent(
   await mkdir(taskDir, { recursive: true });
   await writeFile(join(taskDir, "feature.md"), feature.markdown);
   await writeFile(join(taskDir, "prompt.md"), composePrompt(request, sandbox.port));
-  const runner = createRunner(config.agents[agent].runner);
+  const runner = createRunner(run.runners[agent]);
   return runner.run(request, sandbox);
 }
 
@@ -760,7 +775,7 @@ async function rememberClone(
     agent: string;
     phase: string;
     round: number;
-    cloned: BlindClone;
+    tree: AgentTree;
     head: string;
     sandboxMode: "docker" | "local";
     sandboxPort: number;
@@ -772,12 +787,12 @@ async function rememberClone(
     agent: input.agent,
     phase: input.phase,
     round: input.round,
-    path: input.cloned.path,
-    cloneCommand: input.cloned.command,
-    base: input.cloned.base,
+    path: input.tree.path,
+    cloneCommand: input.tree.command,
+    base: input.tree.base,
     head: input.head,
-    remotes: await remoteList(input.cloned.path),
-    refs: await showRefs(input.cloned.path),
+    remotes: [],
+    refs: [],
     sandboxMode: input.sandboxMode,
     sandboxPort: input.sandboxPort,
     echoedPort: input.echoedPort,
@@ -787,30 +802,63 @@ async function rememberClone(
   return record;
 }
 
-async function selectSandbox(config: Config): Promise<{
+async function selectSandbox(): Promise<{
   mode: "docker" | "local";
   dockerAvailable: boolean;
   fallbackReason?: string;
 }> {
   const available = await dockerAvailable();
-  if (config.sandbox === "docker") {
-    if (!available) {
-      throw new SpecstarError("Docker sandbox was requested but the Docker daemon is unavailable", "docker_unavailable");
-    }
-    return { mode: "docker", dockerAvailable: true };
+  if (unsafeLocalRequested()) {
+    warnUnsafeLocal();
+    return {
+      mode: "local",
+      dockerAvailable: available,
+      fallbackReason: "unsafe-local: Docker sandbox bypassed",
+    };
   }
-  if (config.sandbox === "local") return { mode: "local", dockerAvailable: available };
-  if (available) return { mode: "docker", dockerAvailable: true };
-  return {
-    mode: "local",
-    dockerAvailable: false,
-    fallbackReason: "Docker daemon unavailable; using the local sandbox.",
-  };
+  if (!available) throw new SpecstarError(DOCKER_REQUIRED, "docker_unavailable");
+  return { mode: "docker", dockerAvailable: true };
+}
+
+async function mergeCommits(repo: string, ours: string, theirs: string, message: string): Promise<string | null> {
+  const merged = await git(repo, ["merge-tree", "--write-tree", ours, theirs], { allowFail: true });
+  if (merged.code !== 0) return null;
+  const tree = merged.stdout.split("\n")[0]?.trim() ?? "";
+  if (!/^[0-9a-f]{40}$/.test(tree)) return null;
+  const commit = await git(repo, ["commit-tree", tree, "-p", ours, "-p", theirs, "-m", message]);
+  return commit.stdout.trim();
 }
 
 function canAutoMerge(config: Config, run: RunState, risk: Risk): boolean {
   if (run.autoMerges >= config.maxAutoRounds) return false;
   return RISK_RANK[risk] <= RISK_RANK[config.autoMergeMaxRisk];
+}
+
+function remoteFor(config: Config, runner: string): { host: string; user: string; identity: string } | undefined {
+  if (runner === "scripted") return undefined;
+  if (config.remote.transport !== "ssh" || !config.remote.host) return undefined;
+  return { host: config.remote.host, user: config.remote.user, identity: config.remote.identity };
+}
+
+async function withEffectiveAgents(config: Config): Promise<Config> {
+  const next = structuredClone(config);
+  for (const name of AGENT_NAMES) {
+    const agent = next.agents[name];
+    if (agent.runner === "scripted") continue;
+    const remote = next.remote.transport === "ssh" && next.remote.host;
+    if (remote) continue;
+    const found = await execCommandExists(agent.runner);
+    if (found) continue;
+    agent.runner = "scripted";
+    agent.model = "scripted-deterministic";
+  }
+  return next;
+}
+
+async function execCommandExists(command: string): Promise<boolean> {
+  const { exec } = await import("./util.js");
+  const result = await exec("sh", ["-c", `command -v ${command}`]);
+  return result.code === 0;
 }
 
 function newRun(feature: FeatureDoc, config: Config, prompts: string): RunState {

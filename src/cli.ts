@@ -37,6 +37,8 @@ interface Flags {
   file?: string;
   help: boolean;
   once: boolean;
+  sample: boolean;
+  unsafeLocal: boolean;
 }
 
 async function main(): Promise<void> {
@@ -44,6 +46,7 @@ async function main(): Promise<void> {
   try {
     const [command, ...tail] = process.argv.slice(2);
     flags = parseFlags(tail);
+    if (flags.unsafeLocal) process.env.SPECSTAR_UNSAFE_LOCAL = "1";
     const args = positional(flags);
     const repo = resolve(flags.repo);
     if (!command || command === "help" || flags.help) {
@@ -59,7 +62,7 @@ async function main(): Promise<void> {
       return;
     }
     if (command === "init") {
-      const result = await initRepo(repo, { force: flags.force });
+      const result = await initRepo(repo, { force: flags.force, sample: flags.sample });
       emit(flags, result, result.created ? `initialized ${repo} at ${result.commit}` : `already initialized (${result.commit})`);
       return;
     }
@@ -68,7 +71,7 @@ async function main(): Promise<void> {
       return;
     }
     if (command === "start") {
-      const init = await initRepo(repo);
+      const init = await initRepo(repo, { sample: flags.sample });
       if (init.created) process.stderr.write(`initialized ${repo}\n`);
       await runServe(repo, flags.port);
       return;
@@ -164,8 +167,10 @@ async function main(): Promise<void> {
     if (command === "sandbox" && args[0] === "probe") {
       const result = await probeSandbox();
       emit(flags, result, result.note);
-      if (result.dockerAvailable && !result.dockerExecuted) process.exitCode = 1;
-      if (!result.dockerAvailable && result.echoed !== String(result.port)) process.exitCode = 1;
+      if (result.dockerAvailable && !result.dockerExecuted && !result.localExecuted) process.exitCode = 1;
+      if (!result.dockerAvailable && !result.localExecuted) process.exitCode = 1;
+      if (result.localExecuted && result.echoed !== String(result.port)) process.exitCode = 1;
+      if (result.dockerExecuted && result.echoed !== String(result.port)) process.exitCode = 1;
       return;
     }
     if (command === "runner" && args[0] === "argv") {
@@ -242,7 +247,8 @@ function formatDoctor(
   dockerfile: string,
 ): string {
   return [
-    `Docker: ${report.dockerAvailable ? "available" : "unavailable, local sandbox is the fallback"}`,
+    `Docker: ${report.dockerAvailable ? "available" : "unavailable — pass --unsafe-local for dev/CI"}`,
+    `Network: ${report.network}`,
     `Dockerfile: ${report.dockerfile}`,
     dockerfile.split("\n")[0],
     `Scripted: ${report.commands.scripted.join(" ")}`,
@@ -257,6 +263,8 @@ function parseFlags(argv: string[]): Flags {
     start: true,
     help: false,
     once: false,
+    sample: true,
+    unsafeLocal: false,
   };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -266,6 +274,8 @@ function parseFlags(argv: string[]): Flags {
     else if (token === "--no-start") flags.start = false;
     else if (token === "--help" || token === "-h") flags.help = true;
     else if (token === "--once") flags.once = true;
+    else if (token === "--no-sample") flags.sample = false;
+    else if (token === "--unsafe-local") flags.unsafeLocal = true;
     else if (token === "--repo") flags.repo = argv[++i] ?? flags.repo;
     else if (token === "--port") flags.port = Number(argv[++i]);
     else if (token === "--title") flags.title = argv[++i];
@@ -296,17 +306,17 @@ function helpText(): string {
 Usage:
   specstar init [--repo dir]
   specstar start [--port 4310] [--repo dir]
-  specstar serve [--port 4310] [--repo dir]
-  specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start]
+  specstar serve [--port 4310] [--repo dir] [--unsafe-local]
+  specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start] [--unsafe-local]
   specstar status [run-id] [--json]
   specstar log [--json]
   specstar ui [--once]
   specstar dashboard [--once]
-  specstar approve [run-id]
+  specstar approve [run-id] [--unsafe-local]
   specstar agent set <agent> --model <model> [--runner scripted|claude|codex|opencode]
   specstar agent prompt <agent> [--text text | --file path]
   specstar sandbox doctor [--json]
-  specstar sandbox probe [--json]
+  specstar sandbox probe [--json] [--unsafe-local]
   specstar runner argv --runner claude|codex|opencode --model <model>
   specstar version
   specstar about

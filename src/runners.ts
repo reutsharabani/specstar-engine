@@ -127,7 +127,7 @@ class ScriptedRunner implements AgentRunner {
   readonly kind = "scripted" as const;
 
   async run(request: AgentRequest, sandbox: Sandbox): Promise<AgentResult> {
-    const action = await resolveScriptedAction(request);
+    const action = await resolveScriptedAction(request, sandbox.cloneDir);
     const applied = await sandbox.applyScripted({
       ...action,
       commit: request.phase === "execute",
@@ -199,11 +199,12 @@ class CodingCliRunner implements AgentRunner {
   }
 }
 
-async function resolveScriptedAction(request: AgentRequest): Promise<ScriptedAction> {
+async function resolveScriptedAction(request: AgentRequest, cloneDir: string): Promise<ScriptedAction> {
   const fromDir = await actionFromDirectory(request);
   if (fromDir) return fromDir;
   const fromFence = actionFromFence(request);
   if (fromFence) return fromFence;
+  if (request.phase === "execute") return scaffoldAction(request, cloneDir);
   return builtinAction(request);
 }
 
@@ -249,6 +250,46 @@ function actionFromFence(request: AgentRequest): ScriptedAction | null {
   if (!byAgent) return phaseBlock as ScriptedAction;
   const action = byAgent[request.agent];
   return action ? (action as ScriptedAction) : null;
+}
+
+async function scaffoldAction(request: AgentRequest, cloneDir: string): Promise<ScriptedAction> {
+  const id = request.featureId;
+  if (request.agent === "implementor") {
+    const title = request.featureMarkdown.match(/^title:\s*"?([^"\n]+)"?/m)?.[1] ?? id;
+    return {
+      ok: true,
+      summary: `scaffold src/${id}-feature.txt from the feature`,
+      anchors: featureAnchors(request.featureMarkdown),
+      files: [{ path: `src/${id}-feature.txt`, contents: `${title}\n${id}\n` }],
+    };
+  }
+  if (request.agent === "tester") {
+    let manifest = { version: 1, runtime: "mixed", cases: [] as Array<{ id: string; feature: string; run: string }> };
+    try {
+      manifest = JSON.parse(await readFile(join(cloneDir, "tests", "manifest.json"), "utf8"));
+      if (!Array.isArray(manifest.cases)) manifest.cases = [];
+    } catch {
+      manifest = { version: 1, runtime: "mixed", cases: [] };
+    }
+    const caseId = `${id}-hello`;
+    if (!manifest.cases.some((item) => item.id === caseId)) {
+      manifest.cases.push({ id: caseId, feature: id, run: `sh tests/cases/${caseId}.sh` });
+    }
+    return {
+      ok: true,
+      summary: `blackbox check for ${id}`,
+      anchors: featureAnchors(request.featureMarkdown),
+      files: [
+        {
+          path: `tests/cases/${caseId}.sh`,
+          contents: `#!/bin/sh\n# @feature: ${id}\nset -eu\ngrep -q '${id}' "src/${id}-feature.txt"\n`,
+          mode: "755",
+        },
+        { path: "tests/manifest.json", contents: `${JSON.stringify(manifest, null, 2)}\n` },
+      ],
+    };
+  }
+  return builtinAction(request);
 }
 
 function builtinAction(request: AgentRequest): ScriptedAction {

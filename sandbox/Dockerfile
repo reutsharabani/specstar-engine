@@ -1,7 +1,7 @@
 # Specstar agent sandbox.
-# The daemon mounts exactly one directory: the agent's blind git clone at /work.
-# It injects a unique SPECSTAR_SANDBOX_PORT and publishes that same port.
-# The image does not copy the target repository, the host home directory, or the Docker socket.
+# The daemon mounts one directory: a git-less export of one commit, at /work.
+# The default run uses --network none. It does not publish ports or mount the Docker socket.
+# The image does not copy the target repository or the host home directory.
 FROM debian:bookworm-slim
 
 RUN apt-get update \

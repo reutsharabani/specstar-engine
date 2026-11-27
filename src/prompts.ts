@@ -3,7 +3,7 @@ import type { AgentName } from "./config.js";
 const SHARED_PROTOCOL = `
 ## Harness protocol
 
-You are one agent inside Specstar. You cannot see other agents' branches. Do not try to fetch remotes. There is no \`origin\`.
+You are one agent inside Specstar. The directory is a plain export of one commit. There is no \`.git\` directory and no remotes. Do not run git. Leave files on disk. Specstar diffs that tree, checks directory ownership, and creates the commit.
 
 When you finish, print exactly one fenced block:
 
@@ -52,8 +52,8 @@ A commit that touches those paths is rejected and is not merged. Put behavior in
 ## How to work
 
 1. During planning, list anchors that name the observable contract you will satisfy. Use the same anchor ids a tester would derive from the feature document. Do not mention test filenames.
-2. During execution, implement the contract on top of \`main\`. The repository you are in contains only \`main\`. Other feature branches are not in this object store.
-3. Commit your work with a message that names the feature id.
+2. During execution, implement the contract in this exported tree of \`main\`. Other branches are not here.
+3. Do not commit. Specstar commits the files you leave, and rejects paths you do not own.
 4. Do not weaken the contract to make a test you imagine pass. You have not seen the tests.
 
 ${SHARED_PROTOCOL}
@@ -82,7 +82,7 @@ The suite is the historical blackbox record plus this feature's new cases. Keep 
 
 1. During planning, emit anchors for the observable contract. They must match the implementor's anchors, which are derived from the same feature document.
 2. During execution, add cases and update \`tests/manifest.json\` so the manifest still contains every historical case you were not allowed to drop.
-3. Commit only under \`tests/\`.
+3. Leave changes only under \`tests/\`. Specstar commits them after the ownership check.
 
 ${SHARED_PROTOCOL}
 `,

@@ -1,7 +1,7 @@
 {
   "name": "specstar",
   "version": "0.1.0",
-  "description": "Blind spec-driven development. Four agents, git-isolated worktrees, risk-graded spec PRs.",
+  "description": "Spec-driven development. Four agents, git-less workspaces, Docker with the network off, risk-graded spec PRs.",
   "type": "module",
   "bin": {
     "specstar": "./dist/cli.js"

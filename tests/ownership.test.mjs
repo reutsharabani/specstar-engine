@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { featureBody, git, jsonBlock, remove, setConfig, specstar, tempDir, writeJson } from "./harness.mjs";
@@ -12,7 +12,7 @@ const body = featureBody({
 });
 
 async function prepare(dir) {
-  const init = await specstar(["init", "--repo", dir, "--json"]);
+  const init = await specstar(["init", "--no-sample", "--repo", dir, "--json"]);
   assert.equal(init.code, 0, init.stderr);
   await setConfig(dir, [["auto_approve_plans = false", "auto_approve_plans = true"]]);
 }
@@ -60,6 +60,10 @@ test("implementor commits outside the app tree are rejected and not fetched", as
     assert.equal(payload.run.error.code, "ownership_rejected");
     assert.ok(payload.run.error.paths.includes("tests/pwn.mjs"));
     assert.match(payload.run.error.message, /not fetched/);
+    const workspace = payload.run.clones.find((clone) => clone.agent === "implementor" && clone.phase === "execute");
+    assert.ok(workspace);
+    await assert.rejects(() => access(join(workspace.path, ".git")));
+    assert.match(await readFile(join(workspace.path, "tests/pwn.mjs"), "utf8"), /OWNERSHIP_FORBIDDEN_IMPL/);
     const hunted = await git(dir, ["log", "--all", "-S", "OWNERSHIP_FORBIDDEN_IMPL", "--oneline"]);
     assert.equal(hunted.stdout.trim(), "");
     assert.equal((await git(dir, ["cat-file", "-e", "HEAD:tests/pwn.mjs"])).code === 0, false);

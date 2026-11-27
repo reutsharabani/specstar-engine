@@ -49,7 +49,7 @@ const case3 = { id: "0003-step", feature: "0003", run: "node tests/cases/0003-st
 test("sanity rejects a feature without an observable contract", async () => {
   const dir = await tempDir("sanity-");
   try {
-    assert.equal((await specstar(["init", "--repo", dir])).code, 0);
+    assert.equal((await specstar(["init", "--no-sample", "--repo", dir])).code, 0);
     await setConfig(dir, [["auto_approve_plans = false", "auto_approve_plans = true"]]);
     const bodyFile = join(dir + "-body.md");
     await writeFile(
@@ -97,7 +97,7 @@ test("three sequential features land, including a spec-PR loopback and a superse
   const dir = await tempDir("e2e-");
   const scripts = await tempDir("e2e-scripts-");
   try {
-    assert.equal((await specstar(["init", "--repo", dir, "--json"])).code, 0);
+    assert.equal((await specstar(["init", "--no-sample", "--repo", dir, "--json"])).code, 0);
     await setConfig(dir, [
       ['auto_merge_max_risk = "none"', 'auto_merge_max_risk = "low"'],
       ['sandbox = "auto"', 'sandbox = "local"'],

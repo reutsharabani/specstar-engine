@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -14,12 +14,12 @@ import {
   writeJson,
 } from "./harness.mjs";
 
-test("blind clones use --no-local --single-branch, drop origin, and omit sibling objects", async () => {
+test("agent trees are git archives with no .git and no sibling objects", async () => {
   const dir = await tempDir("blind-");
   const scripts = await tempDir("blind-scripts-");
   try {
     const decoy = await initRepoWithDecoy(dir);
-    const init = await specstar(["init", "--repo", dir, "--json"]);
+    const init = await specstar(["init", "--no-sample", "--repo", dir, "--json"]);
     assert.equal(init.code, 0, init.stderr);
     await setConfig(dir, [["auto_approve_plans = false", "auto_approve_plans = true"]]);
 
@@ -73,41 +73,19 @@ assert.equal(readFileSync("src/marker.txt", "utf8"), "visible-on-main\\n");
     assert.ok(payload.run.clones.length >= 4, "sanity, both planners, both executors, and verifier");
 
     for (const clone of payload.run.clones) {
-      assert.deepEqual(clone.cloneCommand.slice(0, 6), [
-        "git",
-        "clone",
-        "--no-local",
-        "--single-branch",
-        "--branch",
-        "main",
-      ]);
+      assert.deepEqual(clone.cloneCommand.slice(0, 3), ["git", "archive", "--format=tar"]);
       assert.deepEqual(clone.remotes, []);
-      const remotes = await git(clone.path, ["remote"]);
-      assert.equal(remotes.stdout.trim(), "");
-      const refs = await git(clone.path, ["show-ref"]);
-      assert.equal(refs.code, 0);
-      assert.doesNotMatch(refs.stdout, /origin/);
-      assert.doesNotMatch(refs.stdout, /decoy/);
-      assert.doesNotMatch(refs.stdout, /sibling/);
-      const commit = await git(clone.path, ["cat-file", "-t", decoy.commit]);
-      assert.notEqual(commit.code, 0, `sibling commit leaked into ${clone.agent} ${clone.phase}`);
-      const blob = await git(clone.path, ["cat-file", "-t", decoy.blob]);
-      assert.notEqual(blob.code, 0, `sibling blob leaked into ${clone.agent} ${clone.phase}`);
-      if (clone.agent !== "verifier") {
-        const names = refs.stdout
-          .trim()
-          .split("\n")
-          .map((line) => line.split(" ")[1]);
-        assert.deepEqual(names, ["refs/heads/main"]);
-      }
+      assert.deepEqual(clone.refs, []);
+      await assert.rejects(() => access(join(clone.path, ".git")));
+      await assert.rejects(() => access(join(clone.path, "secret.txt")));
       assert.equal(clone.echoedPort, String(clone.sandboxPort));
     }
+    assert.equal((await git(dir, ["cat-file", "-t", decoy.commit])).stdout.trim(), "commit");
+    assert.equal((await git(dir, ["cat-file", "-t", decoy.blob])).stdout.trim(), "blob");
 
     const doctor = jsonBlock((await specstar(["sandbox", "doctor", "--json"])).stdout);
     if (!doctor.dockerAvailable) {
-      assert.ok(
-        payload.run.clones.some((clone) => (clone.fallbackReason ?? "").includes("Docker daemon unavailable")),
-      );
+      assert.ok(payload.run.clones.every((clone) => (clone.fallbackReason ?? "").includes("unsafe-local")));
       assert.ok(payload.run.clones.every((clone) => clone.sandboxMode === "local"));
     }
   } finally {

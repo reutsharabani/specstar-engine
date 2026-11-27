@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { featureBody, git, jsonBlock, remove, setConfig, specstar, tempDir, writeJson } from "./harness.mjs";
 
-test("docker sandbox argv and Dockerfile are explicit, with a local fallback when the daemon is absent", async () => {
+test("docker sandbox argv uses --network none and does not fall back silently", async () => {
   const doctorRun = await specstar(["sandbox", "doctor", "--json"]);
   assert.equal(doctorRun.code, 0, doctorRun.stderr);
   const doctor = jsonBlock(doctorRun.stdout);
@@ -24,10 +24,17 @@ test("docker sandbox argv and Dockerfile are explicit, with a local fallback whe
     assert.equal(argv[argv.indexOf("-w") + 1], "/work");
     assert.ok(argv.includes("-e"));
     assert.ok(argv.includes("SPECSTAR_SANDBOX_PORT=43111"));
-    assert.ok(argv.includes("-p"));
-    assert.ok(argv.includes("43111:43111"));
+    assert.ok(argv.includes("--network"));
+    assert.equal(argv[argv.indexOf("--network") + 1], "none");
+    assert.equal(argv.includes("-p"), false);
     assert.equal(argv.includes("/var/run/docker.sock"), false);
   }
+  const egress = doctor.egress.scripted;
+  assert.equal(egress[egress.indexOf("--network") + 1], "bridge");
+  assert.ok(egress.includes("HTTPS_PROXY=http://specstar-proxy:9"));
+  assert.ok(egress.includes("SPECSTAR_EGRESS_HOSTS=api.anthropic.com"));
+  assert.equal(doctor.fallback, null);
+  assert.equal(doctor.network, "none");
 
   const claude = doctor.commands.claude.join(" ");
   assert.match(claude, /claude --print --output-format stream-json --verbose --permission-mode bypassPermissions --model MODEL/);
@@ -43,13 +50,18 @@ test("docker sandbox argv and Dockerfile are explicit, with a local fallback whe
     assert.equal(probe.dockerExecuted, true);
     assert.equal(probe.echoed, String(probe.port));
   } else {
+    assert.notEqual(probeRun.code, 0);
     assert.equal(probe.dockerExecuted, false);
-    assert.equal(probe.localExecuted, true);
-    assert.equal(probe.echoed, String(probe.port));
-    assert.match(probe.note, /Docker daemon unavailable/);
-    assert.equal(doctor.fallback, "local");
-    assert.ok(probe.command.includes("SPECSTAR_SANDBOX_PORT=" + probe.port));
-    assert.ok(probe.command.includes(`${probe.port}:${probe.port}`));
+    assert.equal(probe.localExecuted, false);
+    assert.match(probe.note, /--unsafe-local/);
+    assert.ok(probe.command.includes("--network"));
+    assert.equal(probe.command[probe.command.indexOf("--network") + 1], "none");
+    const unsafeRun = await specstar(["sandbox", "probe", "--unsafe-local", "--json"]);
+    assert.equal(unsafeRun.code, 0, unsafeRun.stderr);
+    assert.match(unsafeRun.stderr, /WARNING: --unsafe-local/);
+    const unsafe = jsonBlock(unsafeRun.stdout);
+    assert.equal(unsafe.localExecuted, true);
+    assert.equal(unsafe.echoed, String(unsafe.port));
   }
 
   for (const runner of ["claude", "codex", "opencode"]) {
@@ -66,7 +78,7 @@ test("claude headless adapter is invoked with stream-json flags and its edits ca
   const scripts = await tempDir("adapter-scripts-");
   const bin = await tempDir("adapter-bin-");
   try {
-    const init = await specstar(["init", "--repo", dir, "--json"]);
+    const init = await specstar(["init", "--no-sample", "--repo", dir, "--json"]);
     assert.equal(init.code, 0, init.stderr);
     const configured = await specstar(
       ["agent", "set", "implementor", "--model", "adapter-model-1", "--runner", "claude", "--repo", dir, "--json"],

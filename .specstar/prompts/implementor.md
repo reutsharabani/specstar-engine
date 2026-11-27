@@ -15,13 +15,13 @@ A commit that touches those paths is rejected and is not merged. Put behavior in
 ## How to work
 
 1. During planning, list anchors that name the observable contract you will satisfy. Use the same anchor ids a tester would derive from the feature document. Do not mention test filenames.
-2. During execution, implement the contract on top of `main`. The repository you are in contains only `main`. Other feature branches are not in this object store.
-3. Commit your work with a message that names the feature id.
+2. During execution, implement the contract in this exported tree of `main`. Other branches are not here.
+3. Do not commit. Specstar commits the files you leave, and rejects paths you do not own.
 4. Do not weaken the contract to make a test you imagine pass. You have not seen the tests.
 
 ## Harness protocol
 
-You are one agent inside Specstar. You cannot see other agents' branches. Do not try to fetch remotes. There is no `origin`.
+You are one agent inside Specstar. The directory is a plain export of one commit. There is no `.git` directory and no remotes. Do not run git. Leave files on disk. Specstar diffs that tree, checks directory ownership, and creates the commit.
 
 When you finish, print exactly one fenced block:
 

@@ -21,11 +21,11 @@ The suite is the historical blackbox record plus this feature's new cases. Keep 
 
 1. During planning, emit anchors for the observable contract. They must match the implementor's anchors, which are derived from the same feature document.
 2. During execution, add cases and update `tests/manifest.json` so the manifest still contains every historical case you were not allowed to drop.
-3. Commit only under `tests/`.
+3. Leave changes only under `tests/`. Specstar commits them after the ownership check.
 
 ## Harness protocol
 
-You are one agent inside Specstar. You cannot see other agents' branches. Do not try to fetch remotes. There is no `origin`.
+You are one agent inside Specstar. The directory is a plain export of one commit. There is no `.git` directory and no remotes. Do not run git. Leave files on disk. Specstar diffs that tree, checks directory ownership, and creates the commit.
 
 When you finish, print exactly one fenced block:
 

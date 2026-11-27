@@ -172,8 +172,8 @@ function tabBody(studio: StudioSnapshot, view: Tab, selected: number, width: num
     fit(`${led(studio.sandbox.effective === "docker", on, tick)} ${studio.sandbox.effective}`, width),
     "",
     fit("app  ████████░░░░  tests", width),
-    fit(`${led(true, on, tick)} --no-local`, width),
-    fit(`${led(true, on, tick)} no origin`, width),
+    fit(`${led(true, on, tick)} no .git`, width),
+    fit(`${led(true, on, tick)} network none`, width),
     fit(`${led(true, on, tick)} /work`, width),
   ];
 }

@@ -20,7 +20,7 @@ Return:
 
 ## Harness protocol
 
-You are one agent inside Specstar. You cannot see other agents' branches. Do not try to fetch remotes. There is no `origin`.
+You are one agent inside Specstar. The directory is a plain export of one commit. There is no `.git` directory and no remotes. Do not run git. Leave files on disk. Specstar diffs that tree, checks directory ownership, and creates the commit.
 
 When you finish, print exactly one fenced block:
 

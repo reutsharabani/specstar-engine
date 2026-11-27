@@ -17,11 +17,24 @@ export type RunnerKind = "scripted" | "claude" | "codex" | "opencode";
 export type Risk = "low" | "medium" | "high";
 export type MaxRisk = "none" | Risk;
 export type SandboxMode = "auto" | "docker" | "local";
+export type NetworkMode = "none" | "egress";
 
 export interface AgentConfig {
   model: string;
   runner: RunnerKind;
   prompt: string;
+}
+
+export interface OwnershipConfig {
+  implementorForbidden: string[];
+  testerRoot: string;
+}
+
+export interface RemoteConfig {
+  transport: "local" | "ssh";
+  host: string;
+  user: string;
+  identity: string;
 }
 
 export interface Config {
@@ -32,12 +45,20 @@ export interface Config {
   autoMergeMaxRisk: MaxRisk;
   maxAutoRounds: number;
   testTimeoutMs: number;
+  fallbackRunner: "scripted";
+  network: NetworkMode;
+  egressHosts: string[];
+  ownership: OwnershipConfig;
+  remote: RemoteConfig;
   agents: Record<AgentName, AgentConfig>;
 }
+
+export const FREE_MODEL = "opencode/big-pickle";
 
 const RUNNERS = new Set<RunnerKind>(["scripted", "claude", "codex", "opencode"]);
 const RISKS = new Set<MaxRisk>(["none", "low", "medium", "high"]);
 const SANDBOXES = new Set<SandboxMode>(["auto", "docker", "local"]);
+const NETWORKS = new Set<NetworkMode>(["none", "egress"]);
 
 export function configPath(repo: string): string {
   return join(repo, ".specstar", "config.toml");
@@ -45,8 +66,8 @@ export function configPath(repo: string): string {
 
 export function defaultConfig(): Config {
   const agent = (name: AgentName): AgentConfig => ({
-    model: "scripted-deterministic",
-    runner: "scripted",
+    model: FREE_MODEL,
+    runner: "opencode",
     prompt: `.specstar/prompts/${name}.md`,
   });
   return {
@@ -57,6 +78,19 @@ export function defaultConfig(): Config {
     autoMergeMaxRisk: "none",
     maxAutoRounds: 3,
     testTimeoutMs: 600000,
+    fallbackRunner: "scripted",
+    network: "none",
+    egressHosts: [],
+    ownership: {
+      implementorForbidden: ["tests", "features", ".specstar"],
+      testerRoot: "tests",
+    },
+    remote: {
+      transport: "local",
+      host: "",
+      user: "",
+      identity: "",
+    },
     agents: {
       sanity: agent("sanity"),
       implementor: agent("implementor"),
@@ -75,6 +109,19 @@ export function configToToml(config: Config): string {
     auto_merge_max_risk: config.autoMergeMaxRisk,
     max_auto_rounds: config.maxAutoRounds,
     test_timeout_ms: config.testTimeoutMs,
+    fallback_runner: config.fallbackRunner,
+    network: config.network,
+    egress_hosts: config.egressHosts.join(","),
+    ownership: {
+      implementor_forbidden: config.ownership.implementorForbidden.join(","),
+      tester_root: config.ownership.testerRoot,
+    },
+    remote: {
+      transport: config.remote.transport,
+      host: config.remote.host,
+      user: config.remote.user,
+      identity: config.remote.identity,
+    },
     agents: {},
   };
   const agents = table.agents as TomlTable;
@@ -88,7 +135,19 @@ export function configToToml(config: Config): string {
   }
   return (
     "# Specstar repository configuration.\n" +
-    "# Edit prompts with `specstar agent prompt` so each change is its own Git commit.\n" +
+    "# Agents default to OpenCode's free model opencode/big-pickle.\n" +
+    "# If that binary is missing and [remote] is local, Specstar uses fallback_runner.\n" +
+    "# Switch a role with: specstar agent set implementor --runner claude --model claude-sonnet-4-5\n" +
+    "# Or Codex: specstar agent set implementor --runner codex --model gpt-5.4\n" +
+    "# Example remote worker (leave transport = \"local\" until the host is real):\n" +
+    "#   transport = \"ssh\"\n" +
+    "#   host = \"builder.local\"\n" +
+    "#   user = \"specstar\"\n" +
+    "#   identity = \"~/.ssh/specstar_ed25519\"\n" +
+    "# network = \"none\" runs agents with docker --network none.\n" +
+    "# network = \"egress\" allows only egress_hosts through a CONNECT proxy on port 443.\n" +
+    "#   egress_hosts = \"api.anthropic.com,api.openai.com\"\n" +
+    "# Docker is required. --unsafe-local is the dev/CI escape hatch; it is not a config key.\n" +
     "# auto_merge_max_risk = \"none\" keeps spec PRs manual.\n\n" +
     stringifyToml(table)
   );
@@ -114,6 +173,11 @@ export async function loadConfig(repo: string): Promise<Config> {
     autoMergeMaxRisk: enumField(parsed, "auto_merge_max_risk", RISKS, base.autoMergeMaxRisk),
     maxAutoRounds: numberField(parsed, "max_auto_rounds", base.maxAutoRounds),
     testTimeoutMs: numberField(parsed, "test_timeout_ms", base.testTimeoutMs),
+    fallbackRunner: "scripted",
+    network: enumField(parsed, "network", NETWORKS, base.network),
+    egressHosts: readEgressHosts(parsed, base),
+    ownership: readOwnership(parsed, base),
+    remote: readRemote(parsed, base),
     agents: { ...base.agents },
   };
   const agents = asTable(parsed.agents ?? {}, "agents");
@@ -139,6 +203,39 @@ export async function saveConfig(repo: string, config: Config): Promise<void> {
 
 export function isAgentName(value: string): value is AgentName {
   return (AGENT_NAMES as readonly string[]).includes(value);
+}
+
+function readEgressHosts(parsed: TomlTable, base: Config): string[] {
+  if (parsed.egress_hosts === undefined) return base.egressHosts;
+  return asString(parsed.egress_hosts, "egress_hosts")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function readOwnership(parsed: TomlTable, base: Config): OwnershipConfig {
+  if (!parsed.ownership) return base.ownership;
+  const table = asTable(parsed.ownership, "ownership");
+  const raw = table.implementor_forbidden === undefined ? base.ownership.implementorForbidden.join(",") : asString(table.implementor_forbidden, "ownership.implementor_forbidden");
+  return {
+    implementorForbidden: raw.split(",").map((item) => item.trim()).filter(Boolean),
+    testerRoot: table.tester_root === undefined ? base.ownership.testerRoot : asString(table.tester_root, "ownership.tester_root"),
+  };
+}
+
+function readRemote(parsed: TomlTable, base: Config): RemoteConfig {
+  if (!parsed.remote) return base.remote;
+  const table = asTable(parsed.remote, "remote");
+  const transport = table.transport === undefined ? base.remote.transport : asString(table.transport, "remote.transport");
+  if (transport !== "local" && transport !== "ssh") {
+    throw new SpecstarError(`invalid remote.transport '${transport}'`, "invalid_config");
+  }
+  return {
+    transport,
+    host: table.host === undefined ? base.remote.host : asString(table.host, "remote.host"),
+    user: table.user === undefined ? base.remote.user : asString(table.user, "remote.user"),
+    identity: table.identity === undefined ? base.remote.identity : asString(table.identity, "remote.identity"),
+  };
 }
 
 function stringField(table: TomlTable, key: string, fallback: string): string {

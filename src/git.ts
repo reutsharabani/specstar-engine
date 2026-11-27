@@ -29,11 +29,11 @@ export function gitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export async function git(
   repo: string | undefined,
   args: string[],
-  opts: { timeoutMs?: number; allowFail?: boolean } = {},
+  opts: { timeoutMs?: number; allowFail?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecResult> {
   const result = await exec("git", [...GIT_CONFIG, ...args], {
     cwd: repo,
-    env: gitEnv(),
+    env: gitEnv(opts.env),
     timeoutMs: opts.timeoutMs,
   });
   if (!opts.allowFail && result.code !== 0) {

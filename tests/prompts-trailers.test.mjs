@@ -8,7 +8,7 @@ test("prompt edits are their own commits and land with Feature and Prompts-Commi
   const dir = await tempDir("prompts-");
   const scripts = await tempDir("prompts-scripts-");
   try {
-    const init = await specstar(["init", "--repo", dir, "--json"]);
+    const init = await specstar(["init", "--no-sample", "--repo", dir, "--json"]);
     assert.equal(init.code, 0, init.stderr);
     const initCommit = jsonBlock(init.stdout).commit;
     const initFiles = (await git(dir, ["show", "--name-only", "--pretty=format:", initCommit])).stdout

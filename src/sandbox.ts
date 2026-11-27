@@ -1,8 +1,27 @@
 import { mkdtemp, copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startEgressProxy } from "./egress.js";
 import { buildCliInvocation } from "./runners.js";
-import { exec, freePort, packageRoot, type ExecResult } from "./util.js";
+import { exec, freePort, packageRoot, SpecstarError, type ExecResult } from "./util.js";
+
+export const UNSAFE_LOCAL_WARNING =
+  "WARNING: --unsafe-local is set. Agents run on this machine, outside Docker, with no container and no network boundary. Do not use this on a repository you do not trust.";
+
+export const DOCKER_REQUIRED =
+  "Docker is required to run agents (the container network is off unless network = \"egress\"). The daemon is not available. Pass --unsafe-local to run outside a container. That mode is for dev and CI only.";
+
+let unsafeWarned = false;
+
+export function unsafeLocalRequested(): boolean {
+  return process.env.SPECSTAR_UNSAFE_LOCAL === "1";
+}
+
+export function warnUnsafeLocal(): void {
+  if (!unsafeLocalRequested() || unsafeWarned) return;
+  unsafeWarned = true;
+  process.stderr.write(`${UNSAFE_LOCAL_WARNING}\n`);
+}
 
 export interface ScriptedPayload {
   ok?: boolean;
@@ -36,40 +55,53 @@ export function dockerRunArgs(input: {
   cloneDir: string;
   port: number;
   command: string[];
+  network?: "none" | "egress";
+  proxy?: string;
+  egressHosts?: string[];
 }): string[] {
-  return [
-    "docker",
-    "run",
-    "--rm",
-    "--network",
-    "bridge",
+  const network = input.network ?? "none";
+  const args = ["docker", "run", "--rm", "--network", network === "none" ? "none" : "bridge"];
+  if (network === "egress") {
+    const proxy = input.proxy ?? "http://specstar-proxy:9";
+    args.push("--add-host", "specstar-proxy:host-gateway");
+    for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]) {
+      args.push("-e", `${key}=${proxy}`);
+    }
+    args.push("-e", "NO_PROXY=localhost,127.0.0.1");
+    if (input.egressHosts && input.egressHosts.length > 0) {
+      args.push("-e", `SPECSTAR_EGRESS_HOSTS=${input.egressHosts.join(",")}`);
+    }
+  }
+  args.push(
     "-e",
     `SPECSTAR_SANDBOX_PORT=${input.port}`,
     "-e",
     `PORT=${input.port}`,
-    "-p",
-    `${input.port}:${input.port}`,
     "-v",
     `${input.cloneDir}:/work`,
     "-w",
     "/work",
     input.image,
     ...input.command,
-  ];
+  );
+  return args;
 }
 
 export async function describeSandbox(): Promise<{
   dockerAvailable: boolean;
   dockerfile: string;
-  fallback: "local" | null;
+  network: "none";
+  fallback: null;
   commands: { scripted: string[]; claude: string[]; codex: string[]; opencode: string[] };
+  egress: { scripted: string[] };
 }> {
   const available = await dockerAvailable();
   const dockerfile = join(packageRoot(), "sandbox", "Dockerfile");
   const example = {
     image: "specstar-sandbox:m1",
-    cloneDir: "/path/to/agent-clone",
+    cloneDir: "/path/to/agent-tree",
     port: 43111,
+    network: "none" as const,
   };
   const claude = buildCliInvocation("claude", "MODEL", "PROMPT");
   const codex = buildCliInvocation("codex", "MODEL", "PROMPT");
@@ -77,12 +109,22 @@ export async function describeSandbox(): Promise<{
   return {
     dockerAvailable: available,
     dockerfile,
-    fallback: available ? null : "local",
+    network: "none",
+    fallback: null,
     commands: {
       scripted: dockerRunArgs({ ...example, command: ["node", ".specstar/task/entry.cjs"] }),
       claude: dockerRunArgs({ ...example, command: [claude.command, ...claude.args] }),
       codex: dockerRunArgs({ ...example, command: [codex.command, ...codex.args] }),
       opencode: dockerRunArgs({ ...example, command: [opencode.command, ...opencode.args] }),
+    },
+    egress: {
+      scripted: dockerRunArgs({
+        ...example,
+        network: "egress",
+        proxy: "http://specstar-proxy:9",
+        egressHosts: ["api.anthropic.com"],
+        command: ["node", ".specstar/task/entry.cjs"],
+      }),
     },
   };
 }
@@ -104,42 +146,54 @@ export async function probeSandbox(): Promise<{
     port,
     command: ["sh", "-c", 'printf %s "$SPECSTAR_SANDBOX_PORT"'],
   });
-  if (available) {
-    const dir = await mkdtemp(join(tmpdir(), "specstar-probe-"));
-    try {
-      await ensureDockerImage("specstar-sandbox:m1");
-      const argv = dockerRunArgs({
-        image: "specstar-sandbox:m1",
-        cloneDir: dir,
-        port,
-        command: ["sh", "-c", 'printf %s "$SPECSTAR_SANDBOX_PORT"'],
-      });
-      const result = await exec(argv[0], argv.slice(1), { timeoutMs: 180000 });
-      return {
-        dockerAvailable: true,
-        dockerExecuted: result.code === 0,
-        localExecuted: false,
-        port,
-        echoed: result.stdout.trim(),
-        command: argv,
-        note: result.code === 0 ? "docker sandbox executed" : result.stderr,
-      };
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+  if (unsafeLocalRequested()) {
+    warnUnsafeLocal();
+    const local = await exec("sh", ["-c", 'printf %s "$SPECSTAR_SANDBOX_PORT"'], {
+      env: { ...process.env, SPECSTAR_SANDBOX_PORT: String(port), PORT: String(port) },
+    });
+    return {
+      dockerAvailable: available,
+      dockerExecuted: false,
+      localExecuted: local.code === 0,
+      port,
+      echoed: local.stdout.trim(),
+      command,
+      note: "unsafe-local: Docker was not used. Agents would run on this machine.",
+    };
   }
-  const local = await exec("sh", ["-c", 'printf %s "$SPECSTAR_SANDBOX_PORT"'], {
-    env: { ...process.env, SPECSTAR_SANDBOX_PORT: String(port), PORT: String(port) },
-  });
-  return {
-    dockerAvailable: false,
-    dockerExecuted: false,
-    localExecuted: local.code === 0,
-    port,
-    echoed: local.stdout.trim(),
-    command,
-    note: "Docker daemon unavailable; verified the docker run argv and executed the local sandbox fallback.",
-  };
+  if (!available) {
+    return {
+      dockerAvailable: false,
+      dockerExecuted: false,
+      localExecuted: false,
+      port,
+      echoed: "",
+      command,
+      note: DOCKER_REQUIRED,
+    };
+  }
+  const dir = await mkdtemp(join(tmpdir(), "specstar-probe-"));
+  try {
+    await ensureDockerImage("specstar-sandbox:m1");
+    const argv = dockerRunArgs({
+      image: "specstar-sandbox:m1",
+      cloneDir: dir,
+      port,
+      command: ["sh", "-c", 'printf %s "$SPECSTAR_SANDBOX_PORT"'],
+    });
+    const result = await exec(argv[0], argv.slice(1), { timeoutMs: 180000 });
+    return {
+      dockerAvailable: true,
+      dockerExecuted: result.code === 0,
+      localExecuted: false,
+      port,
+      echoed: result.stdout.trim(),
+      command: argv,
+      note: result.code === 0 ? "docker sandbox executed" : result.stderr,
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 export async function readDockerfile(): Promise<string> {
@@ -161,6 +215,10 @@ export async function ensureDockerImage(image: string): Promise<void> {
   }
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 export async function createSandbox(input: {
   mode: "docker" | "local";
   port: number;
@@ -168,14 +226,56 @@ export async function createSandbox(input: {
   dockerAvailable: boolean;
   fallbackReason?: string;
   image?: string;
+  network?: "none" | "egress";
+  egressHosts?: string[];
+  remote?: { host: string; user: string; identity: string };
 }): Promise<Sandbox> {
   const image = input.image ?? "specstar-sandbox:m1";
+  const network = input.network ?? "none";
+  const egressHosts = input.egressHosts ?? [];
   let lastCommand: string[] = [];
   const envFor = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
     ...base,
     SPECSTAR_SANDBOX_PORT: String(input.port),
     PORT: String(input.port),
   });
+
+  async function runInDocker(command: string[]): Promise<ExecResult> {
+    if (network === "egress" && egressHosts.length === 0) {
+      throw new SpecstarError(
+        'network = "egress" needs egress_hosts, for example "api.anthropic.com,api.openai.com". Refusing to open unrestricted outbound access.',
+        "egress_hosts_required",
+      );
+    }
+    await ensureDockerImage(image);
+    if (network === "egress") {
+      const proxy = await startEgressProxy(egressHosts);
+      try {
+        const argv = dockerRunArgs({
+          image,
+          cloneDir: input.cloneDir,
+          port: input.port,
+          command,
+          network,
+          proxy: `http://specstar-proxy:${proxy.port}`,
+          egressHosts,
+        });
+        lastCommand = argv;
+        return await exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+      } finally {
+        await proxy.close();
+      }
+    }
+    const argv = dockerRunArgs({
+      image,
+      cloneDir: input.cloneDir,
+      port: input.port,
+      command,
+      network: "none",
+    });
+    lastCommand = argv;
+    return exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+  }
 
   return {
     mode: input.mode,
@@ -187,17 +287,16 @@ export async function createSandbox(input: {
       return lastCommand;
     },
     async exec(command: string, args: string[]): Promise<ExecResult> {
-      if (input.mode === "docker") {
-        await ensureDockerImage(image);
-        const argv = dockerRunArgs({
-          image,
-          cloneDir: input.cloneDir,
-          port: input.port,
-          command: [command, ...args],
-        });
-        lastCommand = argv;
-        return exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+      if (input.remote?.host && input.mode !== "docker") {
+        const target = input.remote.user ? `${input.remote.user}@${input.remote.host}` : input.remote.host;
+        const remoteCmd = `cd ${shellQuote(input.cloneDir)} && ${shellQuote(command)} ${args.map(shellQuote).join(" ")}`;
+        const sshArgs = ["-o", "BatchMode=yes"];
+        if (input.remote.identity) sshArgs.push("-i", input.remote.identity);
+        sshArgs.push(target, "bash", "-lc", remoteCmd);
+        lastCommand = ["ssh", ...sshArgs];
+        return exec("ssh", sshArgs, { env: envFor(process.env), timeoutMs: 300000 });
       }
+      if (input.mode === "docker") return runInDocker([command, ...args]);
       lastCommand = [command, ...args];
       return exec(command, args, {
         cwd: input.cloneDir,
@@ -212,17 +311,7 @@ export async function createSandbox(input: {
       const entrySrc = join(packageRoot(), "sandbox", "entry.cjs");
       const entryDest = join(taskDir, "entry.cjs");
       await copyFile(entrySrc, entryDest);
-      if (input.mode === "docker") {
-        await ensureDockerImage(image);
-        const argv = dockerRunArgs({
-          image,
-          cloneDir: input.cloneDir,
-          port: input.port,
-          command: ["node", ".specstar/task/entry.cjs"],
-        });
-        lastCommand = argv;
-        return exec(argv[0], argv.slice(1), { timeoutMs: 180000 });
-      }
+      if (input.mode === "docker") return runInDocker(["node", ".specstar/task/entry.cjs"]);
       lastCommand = [process.execPath, entryDest];
       return exec(process.execPath, [entryDest], {
         cwd: input.cloneDir,

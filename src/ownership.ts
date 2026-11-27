@@ -1,18 +1,21 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { showFile } from "./git.js";
 import { SpecstarError } from "./util.js";
 
-const IMPLEMENTOR_FORBIDDEN = ["tests", "features", ".specstar"] as const;
+export const DEFAULT_IMPLEMENTOR_FORBIDDEN = ["tests", "features", ".specstar"];
+export const DEFAULT_TESTER_ROOT = "tests";
 
 export interface OwnershipViolation {
   path: string;
   reason: string;
 }
 
-export function checkImplementorPaths(paths: string[]): OwnershipViolation[] {
+export function checkImplementorPaths(paths: string[], forbidden: string[] = DEFAULT_IMPLEMENTOR_FORBIDDEN): OwnershipViolation[] {
   const violations: OwnershipViolation[] = [];
   for (const file of paths) {
     const top = topSegment(file);
-    if ((IMPLEMENTOR_FORBIDDEN as readonly string[]).includes(top)) {
+    if (forbidden.includes(top)) {
       violations.push({
         path: file,
         reason: `implementor may only modify the application tree, never ${top}/`,
@@ -22,10 +25,10 @@ export function checkImplementorPaths(paths: string[]): OwnershipViolation[] {
   return violations;
 }
 
-export function checkTesterPaths(paths: string[]): OwnershipViolation[] {
+export function checkTesterPaths(paths: string[], testerRoot = DEFAULT_TESTER_ROOT): OwnershipViolation[] {
   const violations: OwnershipViolation[] = [];
   for (const file of paths) {
-    if (topSegment(file) !== "tests") {
+    if (topSegment(file) !== testerRoot) {
       violations.push({
         path: file,
         reason: "tester may only modify tests/",
@@ -42,12 +45,14 @@ export async function checkSupersedes(input: {
   statuses: string[];
   featureId: string;
   supersedes: string[];
+  /** When set, head contents are read from this git-less tree instead of headSha. */
+  headRoot?: string;
 }): Promise<OwnershipViolation[]> {
   const violations: OwnershipViolation[] = [];
   const changed = changedPaths(input.statuses).filter((file) => topSegment(file) === "tests");
   for (const file of changed) {
     if (file === "tests/manifest.json") continue;
-    const next = await showFile(input.repo, input.headSha, file);
+    const next = await readHead(input, file);
     const prev = await showFile(input.repo, input.baseSha, file);
     const owner =
       annotation(next) ?? annotation(prev) ?? ownerFromPath(file);
@@ -67,7 +72,7 @@ export async function checkSupersedes(input: {
   }
 
   const baseManifest = parseManifest(await showFile(input.repo, input.baseSha, "tests/manifest.json"));
-  const headManifest = parseManifest(await showFile(input.repo, input.headSha, "tests/manifest.json"));
+  const headManifest = parseManifest(await readHead(input, "tests/manifest.json"));
   if (changed.includes("tests/manifest.json") || baseManifest.cases.length > 0) {
     for (const prior of baseManifest.cases) {
       const current = headManifest.cases.find((item) => item.id === prior.id);
@@ -124,6 +129,20 @@ export function pathsFromNameStatus(statuses: string[]): string[] {
     if (parts[1]) paths.push(parts[1]);
   }
   return paths;
+}
+
+async function readHead(
+  input: { repo: string; headSha: string; headRoot?: string },
+  file: string,
+): Promise<string | null> {
+  if (input.headRoot) {
+    try {
+      return await readFile(join(input.headRoot, file), "utf8");
+    } catch {
+      return null;
+    }
+  }
+  return showFile(input.repo, input.headSha, file);
 }
 
 function changedPaths(statuses: string[]): string[] {

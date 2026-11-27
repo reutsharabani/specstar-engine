@@ -208,6 +208,7 @@ textarea { min-height: 72px; resize: vertical; }
 
 .drawer, .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); }
 .drawer { display: flex; justify-content: flex-end; }
+.drawer[hidden], .modal[hidden] { display: none; }
 .sheet, .dialog {
   background: var(--paper); border-left: 1px solid var(--line);
   width: min(520px, 100%); height: 100%; padding: 28px;

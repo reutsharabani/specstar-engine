@@ -203,8 +203,8 @@ function sandboxHtml(data) {
     <div class="big"><span class="led ${local ? "run" : "pass"}"></span><b>${local ? "Local" : "Docker"}</b></div>
     <div class="splitbar" aria-label="Ownership"><span class="app">app</span><span class="tests">tests</span></div>
     <div class="checks">
-      <span class="pill"><i class="led pass"></i> --no-local</span>
-      <span class="pill"><i class="led pass"></i> no origin</span>
+      <span class="pill"><i class="led pass"></i> no .git</span>
+      <span class="pill"><i class="led pass"></i> network none</span>
       <span class="pill"><i class="led pass"></i> /work</span>
     </div>
     <button class="chip" id="docker-cmd" type="button">${escapeHtml(cmd.slice(0, 42))}…</button>

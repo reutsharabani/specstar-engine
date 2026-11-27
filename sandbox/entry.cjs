@@ -9,7 +9,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
 
 function fail(message) {
   process.stderr.write(message + "\n");
@@ -44,17 +43,7 @@ for (const file of files) {
   }
 }
 
-let committed = false;
-if (action.commit) {
-  if (files.length === 0) {
-    fail("scripted execute action asked to commit but listed no files");
-  }
-  git(["add", "--", ...files.map((file) => file.path)]);
-  const message = String(action.commitMessage || "specstar: scripted changes");
-  git(["commit", "-m", message]);
-  committed = true;
-}
-
+// Specstar diffs this directory and commits. The agent has no git.
 const result = {
   ok: action.ok !== false,
   summary: String(action.summary || ""),
@@ -62,29 +51,7 @@ const result = {
   risk: action.risk,
   specSuggestion: action.specSuggestion,
   sandboxPort: String(port),
-  committed,
+  committed: false,
 };
 
 process.stdout.write(JSON.stringify(result));
-
-function git(args) {
-  execFileSync(
-    "git",
-    [
-      "-c",
-      "user.name=Specstar",
-      "-c",
-      "user.email=specstar@localhost",
-      "-c",
-      "commit.gpgsign=false",
-      "-c",
-      "safe.directory=*",
-      ...args,
-    ],
-    {
-      cwd: process.cwd(),
-      stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
-    },
-  );
-}

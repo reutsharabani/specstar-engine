@@ -5,7 +5,7 @@ import { checkFeatureContract, parseFrontmatter, serializeFeature, type Contract
 import { featureRef, loadFeature } from "./feature.js";
 import { git, headSha, listRefs, promptsCommit } from "./git.js";
 import { listRuns, type RunState, type SpecPrRecord } from "./pipeline.js";
-import { describeSandbox, dockerAvailable } from "./sandbox.js";
+import { describeSandbox, dockerAvailable, unsafeLocalRequested } from "./sandbox.js";
 
 export interface Trailers {
   feature?: string;
@@ -92,8 +92,8 @@ export async function loadStudio(repo: string): Promise<StudioSnapshot> {
   ]);
   const features = await readFeatures(repo, commits, runs);
   const specPrs = await readSpecPrs(repo, runs);
-  const effective: "docker" | "local" =
-    config.sandbox === "local" ? "local" : config.sandbox === "docker" ? "docker" : dockerUp ? "docker" : "local";
+  const unsafe = unsafeLocalRequested();
+  const effective: "docker" | "local" = dockerUp && !unsafe ? "docker" : "local";
   const promptHistory = await readPromptHistory(repo, commits);
   return {
     head,
@@ -113,16 +113,17 @@ export async function loadStudio(repo: string): Promise<StudioSnapshot> {
       requested: config.sandbox,
       effective,
       dockerAvailable: dockerUp,
-      fallbackReason:
-        config.sandbox === "auto" && !dockerUp
-          ? "Docker daemon unavailable; using the local sandbox."
-          : undefined,
+      fallbackReason: unsafe
+        ? "unsafe-local: agents run outside Docker."
+        : dockerUp
+          ? undefined
+          : "Docker is required. Pass --unsafe-local to run on this machine.",
       dockerfile: described.dockerfile,
       commands: described.commands,
       blindness: [
-        "git clone --no-local --single-branch --branch main",
-        "git remote remove origin",
-        "sibling refs are absent from the clone object store",
+        "git archive of one commit",
+        "agent tree has no .git",
+        "Specstar commits after the ownership diff",
       ],
       boundaries: [
         { path: "app tree", owner: "Implementor", rule: "Everything except tests/, features/, and .specstar/" },

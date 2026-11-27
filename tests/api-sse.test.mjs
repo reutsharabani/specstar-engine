@@ -10,7 +10,7 @@ test("HTTP and SSE cover init-free feature lifecycle, approval, and prompt commi
   const scripts = await tempDir("api-scripts-");
   let child;
   try {
-    assert.equal((await specstar(["init", "--repo", dir])).code, 0);
+    assert.equal((await specstar(["init", "--no-sample", "--repo", dir])).code, 0);
     await setConfig(dir, [
       ['sandbox = "auto"', 'sandbox = "local"'],
     ]);
@@ -50,7 +50,7 @@ test("HTTP and SSE cover init-free feature lifecycle, approval, and prompt commi
     );
     const body = await (await import("node:fs/promises")).readFile(bodyFile, "utf8");
 
-    child = spawn(process.execPath, [SPECSTAR, "serve", "--port", "0", "--repo", dir], {
+    child = spawn(process.execPath, [SPECSTAR, "serve", "--port", "0", "--unsafe-local", "--repo", dir], {
       cwd: dir,
       env: { ...process.env, SPECSTAR_SCRIPTED_DIR: scripts },
       stdio: ["ignore", "pipe", "pipe"],

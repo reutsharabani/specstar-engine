@@ -45,7 +45,7 @@ test("studio HTTP API and web assets serve the repository", async () => {
   const dir = await tempDir("studio-");
   let child;
   try {
-    assert.equal((await specstar(["init", "--repo", dir])).code, 0);
+    assert.equal((await specstar(["init", "--no-sample", "--repo", dir])).code, 0);
     await mkdir(join(dir, "features"), { recursive: true });
     await writeFile(
       join(dir, "features", "0001-marker.md"),
@@ -97,7 +97,7 @@ test("studio HTTP API and web assets serve the repository", async () => {
     assert.equal(overview.features[0].landed.trailers.verifierResult, "pass");
     assert.equal(overview.features[0].landed.trailers.implementorModel, "scripted-deterministic");
     assert.ok(overview.sandbox.commands.scripted.includes("/work") || overview.sandbox.commands.scripted.join(" ").includes("/work"));
-    assert.ok(overview.sandbox.blindness.some((line) => line.includes("--no-local")));
+    assert.ok(overview.sandbox.blindness.some((line) => line.includes("no .git")));
 
     const features = await (await fetch(`${url}/api/features`)).json();
     assert.equal(features.features.length, 1);

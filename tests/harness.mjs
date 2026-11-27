@@ -34,7 +34,11 @@ export function run(cmd, args, { cwd, env, input } = {}) {
 }
 
 export function specstar(args, opts = {}) {
-  return run(process.execPath, [SPECSTAR, ...args], opts);
+  const command = args[0];
+  const runsAgents = command === "feature" || command === "approve" || command === "serve" || command === "start";
+  const argv =
+    runsAgents && !opts.dockerRequired && !args.includes("--unsafe-local") ? [...args, "--unsafe-local"] : args;
+  return run(process.execPath, [SPECSTAR, ...argv], opts);
 }
 
 export function git(repo, args, opts = {}) {
