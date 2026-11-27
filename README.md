@@ -1,8 +1,8 @@
 # Specstar
 
-<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo. Title card, then init, Composer, the pipeline, and the CLI. 61 seconds." width="720"></a>
+<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo. Live opencode/big-pickle in Docker, egress limited to opencode.ai. 1:49." width="720"></a>
 
-The demo is [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) (1:01, 1280×720). Agents ran in Docker with `--network none`. OpenCode is not installed on the recording machine, so the runs used the scripted fallback. The trailers say `scripted-deterministic`. That is not a live model call. The clock in the corner is elapsed time.
+The demo is [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) (1:49, 1280×720). Agents ran in Docker with `network = "egress"` and `egress_hosts = "opencode.ai"`. The model is OpenCode's free `opencode/big-pickle`, with no API key. Trailers say `Implementor-Model: opencode/big-pickle` and `Tester-Model: opencode/big-pickle`. Model waits are shown at 8×. The clock is real elapsed time and finishes near 07:40.
 
 Specstar runs a feature from a written spec to a merge on `main`. Four agents share the spec and nothing else: a sanity checker, an implementor, a tester, and a verifier. Each agent gets a plain export of one commit, with no `.git` directory. Specstar diffs that tree, enforces directory ownership, and makes the commit itself. When the new blackbox suite fails, Specstar opens a risk-graded spec PR against the original feature branch instead of patching the code in place.
 
@@ -43,12 +43,14 @@ If Docker is not installed, add `--unsafe-local` to `serve`, `feature new`, and 
 
 Agents never see `.git`. Specstar exports the base commit with `git archive`, runs the agent in that directory, diffs the result, and rejects an ownership violation before it creates a commit. The implementor may not touch `tests/`, `features/`, or `.specstar/`. The tester may only touch `tests/`. Specstar writes the commit and the land trailers.
 
-The container default is `docker run --network none`. Set `network = "egress"` and `egress_hosts` to allow HTTPS only to those hosts, through a CONNECT proxy on port 443. An empty allowlist is refused. Example:
+The container default is `docker run --network none`. Live model calls need `network = "egress"`. Specstar then allows HTTPS only to `egress_hosts`, through a CONNECT proxy on port 443. An empty allowlist is refused. The free OpenCode model uses:
 
 ```toml
 network = "egress"
-egress_hosts = "api.anthropic.com,api.openai.com"
+egress_hosts = "opencode.ai"
 ```
+
+Add `api.anthropic.com` or `api.openai.com` only when that agent's runner is Claude or Codex.
 
 `--unsafe-local` skips the container. Use it for dev and CI when Docker is absent. Do not use it on a repository you do not trust.
 

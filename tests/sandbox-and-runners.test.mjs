@@ -32,7 +32,7 @@ test("docker sandbox argv uses --network none and does not fall back silently", 
   const egress = doctor.egress.scripted;
   assert.equal(egress[egress.indexOf("--network") + 1], "bridge");
   assert.ok(egress.includes("HTTPS_PROXY=http://specstar-proxy:9"));
-  assert.ok(egress.includes("SPECSTAR_EGRESS_HOSTS=api.anthropic.com"));
+  assert.ok(egress.includes("SPECSTAR_EGRESS_HOSTS=opencode.ai"));
   assert.equal(doctor.fallback, null);
   assert.equal(doctor.network, "none");
 
@@ -41,7 +41,7 @@ test("docker sandbox argv uses --network none and does not fall back silently", 
   const codex = doctor.commands.codex.join(" ");
   assert.match(codex, /codex exec --json --sandbox workspace-write --skip-git-repo-check --model MODEL/);
   const opencode = doctor.commands.opencode.join(" ");
-  assert.match(opencode, /opencode run --format json --auto --model MODEL/);
+  assert.match(opencode, /opencode run --format json --auto --model MODEL --standalone/);
 
   const probeRun = await specstar(["sandbox", "probe", "--json"]);
   const probe = jsonBlock(probeRun.stdout);

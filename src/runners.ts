@@ -90,7 +90,7 @@ export function buildCliInvocation(
   }
   return {
     command: "opencode",
-    args: ["run", "--format", "json", "--auto", "--model", model, prompt],
+    args: ["run", "--format", "json", "--auto", "--model", model, "--standalone", prompt],
   };
 }
 
@@ -172,13 +172,14 @@ class CodingCliRunner implements AgentRunner {
     );
     const result = await sandbox.exec(invocation.command, invocation.args);
     const rawLog = `${result.stdout}\n${result.stderr}`;
-    if (result.code !== 0) {
+    const extracted = extractSpecstarResult(rawLog);
+    if (result.code !== 0 && !extracted) {
+      const tail = (result.stderr || result.stdout).slice(-2000);
       throw new SpecstarError(
-        `${this.kind} exited ${result.code}: ${(result.stderr || result.stdout).slice(0, 2000)}`,
+        `${this.kind} exited ${result.code}: ${tail}`,
         "agent_failed",
       );
     }
-    const extracted = extractSpecstarResult(rawLog);
     if (!extracted) {
       throw new SpecstarError(
         `${this.kind} did not print a specstar-result block`,

@@ -20,7 +20,7 @@ The suite is the historical blackbox record plus this feature's new cases. Keep 
 ## How to work
 
 1. During planning, emit anchors for the observable contract. They must match the implementor's anchors, which are derived from the same feature document.
-2. During execution, add cases and update `tests/manifest.json` so the manifest still contains every historical case you were not allowed to drop.
+2. During execution, add cases only for the current feature id and update `tests/manifest.json`. Do not add a case or a file for any other id, including specs already on `main`. The application tree may be empty. Do not treat a missing product file as a failure, and do not create one. Write the tests, then print the specstar-result fence.
 3. Leave changes only under `tests/`. Specstar commits them after the ownership check.
 
 ## Harness protocol

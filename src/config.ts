@@ -146,7 +146,7 @@ export function configToToml(config: Config): string {
     "#   identity = \"~/.ssh/specstar_ed25519\"\n" +
     "# network = \"none\" runs agents with docker --network none.\n" +
     "# network = \"egress\" allows only egress_hosts through a CONNECT proxy on port 443.\n" +
-    "#   egress_hosts = \"api.anthropic.com,api.openai.com\"\n" +
+    "#   egress_hosts = \"opencode.ai\"\n" +
     "# Docker is required. --unsafe-local is the dev/CI escape hatch; it is not a config key.\n" +
     "# auto_merge_max_risk = \"none\" keeps spec PRs manual.\n\n" +
     stringifyToml(table)

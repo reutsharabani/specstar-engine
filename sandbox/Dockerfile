@@ -5,7 +5,9 @@
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git python3 nodejs \
+  && apt-get install -y --no-install-recommends ca-certificates curl git python3 nodejs \
+  && curl -fsSL https://opencode.ai/v2/install | bash \
+  && ln -sf /root/.opencode/bin/opencode /usr/local/bin/opencode \
   && rm -rf /var/lib/apt/lists/* \
   && if ! command -v node >/dev/null 2>&1; then ln -s "$(command -v nodejs)" /usr/local/bin/node; fi
 

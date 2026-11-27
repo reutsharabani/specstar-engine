@@ -122,7 +122,7 @@ export async function describeSandbox(): Promise<{
         ...example,
         network: "egress",
         proxy: "http://specstar-proxy:9",
-        egressHosts: ["api.anthropic.com"],
+        egressHosts: ["opencode.ai"],
         command: ["node", ".specstar/task/entry.cjs"],
       }),
     },

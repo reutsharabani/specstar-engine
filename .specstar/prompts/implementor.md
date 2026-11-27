@@ -15,7 +15,7 @@ A commit that touches those paths is rejected and is not merged. Put behavior in
 ## How to work
 
 1. During planning, list anchors that name the observable contract you will satisfy. Use the same anchor ids a tester would derive from the feature document. Do not mention test filenames.
-2. During execution, implement the contract in this exported tree of `main`. Other branches are not here.
+2. During execution, implement only the current feature in this exported tree of `main`. Do not create files for any other feature id. Other branches are not here.
 3. Do not commit. Specstar commits the files you leave, and rejects paths you do not own.
 4. Do not weaken the contract to make a test you imagine pass. You have not seen the tests.
 
