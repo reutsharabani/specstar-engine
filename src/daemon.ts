@@ -323,6 +323,8 @@ function asStrings(value: unknown): string[] | undefined {
 const WEB_FILES: Record<string, string> = {
   "/": "index.html",
   "/index.html": "index.html",
+  "/help": "help.html",
+  "/help.html": "help.html",
   "/studio.css": "studio.css",
   "/studio.js": "studio.js",
 };

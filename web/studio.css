@@ -166,7 +166,30 @@ code, .mono { font-family: var(--mono); }
 }
 .tick .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.form { display: grid; gap: 18px; max-width: 640px; margin: 12px auto; }
+.form { display: grid; gap: 18px; max-width: 720px; margin: 12px auto; }
+.lede { margin: 0; color: var(--foam); line-height: 1.5; }
+.hint { color: var(--muted); font-size: 13px; line-height: 1.45; }
+.field-name { color: var(--foam); font-size: 14px; font-weight: 650; }
+.example-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.example-row a { text-decoration: none; }
+.preview-block { display: grid; gap: 8px; }
+.preview-block h2 { margin: 8px 0 0; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--brass); }
+.spec-preview {
+  margin: 0; max-height: 280px; overflow: auto; white-space: pre-wrap;
+  background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 14px; font-family: var(--mono); font-size: 12px; line-height: 1.45;
+}
+.reasons { margin: 0; color: var(--fail); min-height: 1em; }
+.help { max-width: 720px; margin: 0 auto; padding: 48px 24px 72px; display: grid; gap: 14px; }
+.help h1 { margin: 0; font-family: var(--serif); font-weight: 500; font-size: 40px; }
+.help h2 { margin: 18px 0 0; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--brass); }
+.help a { color: var(--brass); }
+.help .btn { justify-self: start; text-decoration: none; }
+.help dl { display: grid; gap: 12px; margin: 0; }
+.help dt { color: var(--foam); font-weight: 650; }
+.help dd { margin: 0; color: var(--muted); line-height: 1.5; }
+.help ol { margin: 0; padding-left: 1.2em; color: var(--muted); display: grid; gap: 8px; }
+.help code { color: var(--foam); }
 label { display: grid; gap: 8px; color: var(--muted); font-size: 13px; }
 input, textarea, select {
   background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
