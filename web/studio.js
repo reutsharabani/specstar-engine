@@ -13,7 +13,7 @@ const views = ["pipeline", "features", "compose", "approvals", "agents", "sandbo
 const titles = {
   pipeline: "Pipeline",
   features: "Features",
-  compose: "Composer",
+  compose: "New feature",
   approvals: "Approvals",
   agents: "Agents",
   sandbox: "Sandbox",
@@ -146,18 +146,75 @@ function featuresHtml(data) {
   }).join("")}</div>`;
 }
 
+const EXAMPLES = {
+  counter: {
+    title: "Count by one",
+    criteria: "Calling increment(0) returns 1.\nCalling increment(41) returns 42.\nRunning the program with argument 41 prints 42 and exits 0.",
+    contract: "Command `node src/counter.mjs 41` prints `42` and exits 0.",
+    anchors: "fn:increment, cmd:node src/counter.mjs, out:42",
+    supersedes: "",
+  },
+  trapman: {
+    title: "Trap the other player",
+    criteria: "Two players move around a maze from one keyboard.\nA snare arms a trap on the floor cell that player is facing.\nThe other player freezes for three of their turns after stepping on that trap.",
+    contract: "Command `node src/arena.mjs --demo` exits 0 and its stdout contains `caught=p2`.",
+    anchors: "cmd:node src/arena.mjs --demo, out:caught=p2",
+    supersedes: "",
+  },
+};
+
+const CHECKS = [
+  ["Title", "Name"],
+  ["Outcomes", "Outcomes"],
+  ["Contract", "A command"],
+  ["Anchors", "An anchor"],
+];
+
 function composeHtml() {
   return `<form class="form" id="composer">
-    <div class="meter"><div class="bar" id="ready"><i style="width:0%"></i></div><b id="ready-label">0%</b></div>
-    <div class="checks" id="checks">
-      ${["Title", "Outcomes", "Contract", "Anchors"].map((name) => `<span class="check" data-check="${name}"><i class="led idle"></i>${name}</span>`).join("")}
+    <p class="lede">Write one feature. Two agents who cannot see each other will build it and test it, using only this text. Say what a person can check, and the exact command that proves it.</p>
+    <div class="example-row">
+      <button class="btn ghost" type="button" data-example="counter">Fill the counter example</button>
+      <button class="btn ghost" type="button" data-example="trapman">Fill the maze example</button>
+      <a class="btn ghost" href="/help">How to write a feature</a>
     </div>
-    <label>Title<input name="title" placeholder="Filter by tag" /></label>
-    <label>Outcomes<textarea name="criteria" placeholder="One checkable outcome per line"></textarea></label>
-    <label>Contract<textarea name="contract" placeholder="\`node dist/cli.js status\` exits 0"></textarea></label>
-    <label>Anchors<input name="anchors" placeholder="cmd:specstar status" /></label>
-    <label>Supersedes<input name="supersedes" placeholder="0001" /></label>
-    <button class="btn" type="submit">Create</button>
+    <div class="meter"><div class="bar" id="ready"><i style="width:0%"></i></div><b id="ready-label">Empty</b></div>
+    <div class="checks" id="checks">
+      ${CHECKS.map(([key, label]) => `<span class="check" data-check="${key}"><i class="led idle"></i>${label}</span>`).join("")}
+    </div>
+    <label>
+      <span class="field-name">Name</span>
+      <span class="hint">A short name. Specstar turns it into the feature file name. Write "Count by one", not a paragraph.</span>
+      <input name="title" placeholder="Count by one" />
+    </label>
+    <label>
+      <span class="field-name">What must be true</span>
+      <span class="hint">One outcome per line. A reviewer should be able to check each line without reading the code. "It feels fast" does not count.</span>
+      <textarea name="criteria" placeholder="Calling increment(41) returns 42."></textarea>
+    </label>
+    <label>
+      <span class="field-name">How to check it</span>
+      <span class="hint">The exact command, function, or page, and the output or status it produces. Put the command in backticks. This is the only thing the test is allowed to call.</span>
+      <textarea name="contract" placeholder="Command \`node src/counter.mjs 41\` prints 42 and exits 0."></textarea>
+    </label>
+    <label>
+      <span class="field-name">Shared names</span>
+      <span class="hint">Short ids both agents copy before they write anything. Separate them with commas. Take them from the command and the output above, for example cmd:node src/counter.mjs, out:42.</span>
+      <input name="anchors" placeholder="cmd:node src/counter.mjs, out:42" />
+    </label>
+    <label>
+      <span class="field-name">Replaces an older feature</span>
+      <span class="hint">Leave this empty. Fill it only when this feature changes something an older feature already required. List those ids, such as 0001. Their tests may change. Every other old test must still pass.</span>
+      <input name="supersedes" placeholder="Leave empty, or 0001" />
+    </label>
+    <section class="preview-block">
+      <h2>Spec that will be saved</h2>
+      <p class="hint">This is the file the agents read. The real feature number is assigned when you start. 0000 here means "not saved yet".</p>
+      <pre class="spec-preview" id="spec-preview">The spec appears here as you type.</pre>
+      <p class="reasons" id="spec-reasons"></p>
+    </section>
+    <button class="btn" id="start-feature" type="submit" disabled>Start this feature</button>
+    <p class="hint">Start checks that the spec is concrete, then asks each agent for a plan. You approve both plans before any code is written. Open Approvals for that step.</p>
   </form>`;
 }
 
@@ -229,18 +286,49 @@ function bind(root) {
   if (form) {
     const paint = () => paintReadiness(form);
     form.addEventListener("input", paint);
+    form.querySelectorAll("[data-example]").forEach((node) => node.addEventListener("click", () => {
+      fillExample(form, node.dataset.example);
+      paint();
+    }));
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (!state.preview?.ok) return;
       const body = formBody(form);
-      await act(form.querySelector("button"), () => fetch("/api/features", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, body: state.preview?.markdown, start: true }),
-      }));
-      show("pipeline");
+      const button = form.querySelector("#start-feature");
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/features", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...body, body: state.preview.markdown, start: true }),
+        });
+        if (!response.ok) {
+          const payload = await response.json();
+          openSheet("Could not start", `<p>${escapeHtml(payload.error || "failed")}</p>`);
+          button.disabled = false;
+          return;
+        }
+        await refresh();
+        show("pipeline");
+      } catch (error) {
+        openSheet("Could not start", `<p>${escapeHtml(error.message || "failed")}</p>`);
+        button.disabled = false;
+      }
     });
+    const pending = new URLSearchParams(location.search).get("example");
+    if (pending && EXAMPLES[pending]) fillExample(form, pending);
     paint();
   }
+}
+
+function fillExample(form, name) {
+  const example = EXAMPLES[name];
+  if (!example) return;
+  form.elements.title.value = example.title;
+  form.elements.criteria.value = example.criteria;
+  form.elements.contract.value = example.contract;
+  form.elements.anchors.value = example.anchors;
+  form.elements.supersedes.value = example.supersedes;
 }
 
 function replay() {
@@ -335,18 +423,30 @@ function paintReadiness(form) {
   };
   const score = Object.values(flags).filter(Boolean).length;
   form.querySelector("#ready i").style.width = `${score * 25}%`;
-  form.querySelector("#ready-label").textContent = `${score * 25}%`;
+  form.querySelector("#ready-label").textContent = score === 4 ? "Ready to start" : `${score} of 4 filled`;
   form.querySelectorAll("[data-check]").forEach((node) => {
     node.querySelector(".led").className = `led ${flags[node.dataset.check] ? "pass" : "idle"}`;
   });
+  const start = form.querySelector("#start-feature");
+  if (start) start.disabled = score < 4;
   clearTimeout(paintReadiness.timer);
+  const ticket = (paintReadiness.ticket = (paintReadiness.ticket || 0) + 1);
   paintReadiness.timer = setTimeout(async () => {
     const response = await fetch("/api/features/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    if (ticket !== paintReadiness.ticket) return;
     state.preview = await response.json();
+    const preview = form.querySelector("#spec-preview");
+    const reasons = form.querySelector("#spec-reasons");
+    const start = form.querySelector("#start-feature");
+    if (preview) preview.textContent = state.preview.markdown || "The spec appears here as you type.";
+    if (reasons) {
+      reasons.textContent = state.preview.ok ? "" : (state.preview.reasons || []).join(" ");
+    }
+    if (start) start.disabled = !state.preview.ok;
   }, 200);
 }
 

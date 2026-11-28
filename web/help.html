@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>How to write a Specstar feature</title>
+  <link rel="stylesheet" href="/studio.css" />
+</head>
+<body>
+  <main class="help">
+    <p class="hint"><a href="/#compose">Back to New feature</a></p>
+    <h1>How to write a feature</h1>
+    <p class="lede">A feature is a short spec. You describe what a person can observe. Specstar does not want an implementation plan. Two agents read this text and nothing each other writes: one builds the program, one writes tests that call it from the outside.</p>
+
+    <h2>What to type in each box</h2>
+    <dl>
+      <dt>Name</dt>
+      <dd>A few words that name the feature. "Count by one" becomes the file <code>features/0002-count-by-one.md</code>. The number is assigned when you start.</dd>
+      <dt>What must be true</dt>
+      <dd>One checkable outcome per line. Each line should still make sense to someone who has not seen the code. "Users love it" is not a line. "Calling increment(41) returns 42" is.</dd>
+      <dt>How to check it</dt>
+      <dd>The command, function, or page an outsider runs, and the exact result. Put the command in backticks. The tester is only allowed to call what you name here. If you forget the command, Specstar refuses to start.</dd>
+      <dt>Shared names</dt>
+      <dd>Short labels both agents must repeat in their plans, separated by commas. Copy them from the command and the output: <code>cmd:node src/counter.mjs</code>, <code>out:42</code>. If the two plans name different things, you will see that before any code is written.</dd>
+      <dt>Replaces an older feature</dt>
+      <dd>Leave this empty on a new idea. Fill it with ids such as <code>0001</code> only when this feature changes behavior those older features already required. Tests for the ids you list may change. Every other test must still pass.</dd>
+    </dl>
+
+    <h2>What Start does</h2>
+    <ol>
+      <li>A quick check rejects a spec that has no concrete outcome or no command.</li>
+      <li>The builder and the tester each write a plan from the spec alone.</li>
+      <li>You compare the plans under Approvals. Approve them, or rewrite the spec.</li>
+      <li>They work in separate copies. The builder cannot edit <code>tests/</code>. The tester cannot edit the program.</li>
+      <li>If the tests fail, Specstar suggests a clearer spec. It does not patch the code to match a bad test.</li>
+    </ol>
+
+    <h2>Example: a counter</h2>
+    <p>This is a complete feature. You can drop it into the form with one click.</p>
+    <p><a class="btn" href="/?example=counter#compose">Fill the counter example</a></p>
+    <pre class="spec-preview">Name
+  Count by one
+
+What must be true
+  Calling increment(0) returns 1.
+  Calling increment(41) returns 42.
+  Running the program with argument 41 prints 42 and exits 0.
+
+How to check it
+  Command `node src/counter.mjs 41` prints `42` and exits 0.
+
+Shared names
+  fn:increment, cmd:node src/counter.mjs, out:42
+
+Replaces an older feature
+  (leave empty)</pre>
+
+    <h2>Example: a maze game</h2>
+    <p>Same shape, for something you can see. Name the keys, the rule, and a command whose output proves the rule. Do not describe pixels unless a check can see them.</p>
+    <p><a class="btn" href="/?example=trapman#compose">Fill the maze example</a></p>
+    <pre class="spec-preview">Name
+  Trap the other player
+
+What must be true
+  Two players move around a maze from one keyboard.
+  A snare arms a trap on the floor cell that player is facing.
+  The other player freezes for three of their turns after stepping on that trap.
+
+How to check it
+  Command `node src/arena.mjs --demo` exits 0 and its stdout contains `caught=p2`.
+
+Shared names
+  cmd:node src/arena.mjs --demo, out:caught=p2
+
+Replaces an older feature
+  (leave empty)</pre>
+
+    <p class="hint">The spec preview on the New feature page is the file the agents will read. When every line is something you could check yourself, start it.</p>
+  </main>
+</body>
+</html>

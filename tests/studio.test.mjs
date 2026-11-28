@@ -89,7 +89,19 @@ test("studio HTTP API and web assets serve the repository", async () => {
     assert.match(await css.text(), /--brass/);
     const js = await fetch(`${url}/studio.js`);
     assert.equal(js.status, 200);
-    assert.match(await js.text(), /EventSource/);
+    const script = await js.text();
+    assert.match(script, /EventSource/);
+    assert.match(script, /Fill the counter example/);
+    assert.match(script, /How to write a feature/);
+
+    const help = await fetch(`${url}/help`);
+    assert.equal(help.status, 200);
+    assert.match(help.headers.get("content-type") ?? "", /text\/html/);
+    const helpHtml = await help.text();
+    assert.match(helpHtml, /How to write a feature/);
+    assert.match(helpHtml, /What must be true/);
+    assert.match(helpHtml, /Count by one/);
+    assert.match(helpHtml, /example=counter/);
 
     const overview = await (await fetch(`${url}/api/overview`)).json();
     assert.equal(overview.features[0].id, "0001");
