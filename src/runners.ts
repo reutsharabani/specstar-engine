@@ -51,11 +51,17 @@ export function createRunner(kind: RunnerKind): AgentRunner {
   return new CodingCliRunner(kind);
 }
 
+// OpenCode v1 reads `permission`; v2 reads `permissions` rules. Deny web tools and questions in both.
+export const OPENCODE_HEADLESS_CONFIG = JSON.stringify({
+  permission: { websearch: "deny", webfetch: "deny", question: "deny" },
+  permissions: ["websearch", "webfetch", "question"].map((action) => ({ action, resource: "*", effect: "deny" })),
+});
+
 export function buildCliInvocation(
   kind: Exclude<RunnerKind, "scripted">,
   model: string,
   prompt: string,
-): { command: string; args: string[] } {
+): { command: string; args: string[]; env?: Record<string, string> } {
   if (kind === "claude") {
     return {
       command: "claude",
@@ -91,6 +97,8 @@ export function buildCliInvocation(
   return {
     command: "opencode",
     args: ["run", "--format", "json", "--auto", "--model", model, "--standalone", prompt],
+    // Web tools cannot pass the egress allowlist, and a headless run aborts on their prompt.
+    env: { OPENCODE_CONFIG_CONTENT: OPENCODE_HEADLESS_CONFIG },
   };
 }
 
@@ -170,9 +178,20 @@ class CodingCliRunner implements AgentRunner {
       request.model,
       "Follow .specstar/task/prompt.md exactly. Print a specstar-result JSON fence when you finish.",
     );
-    const result = await sandbox.exec(invocation.command, invocation.args);
-    const rawLog = `${result.stdout}\n${result.stderr}`;
-    const extracted = extractSpecstarResult(rawLog);
+    let result = await sandbox.exec(invocation.command, invocation.args, invocation.env);
+    let rawLog = `${result.stdout}\n${result.stderr}`;
+    let extracted = extractSpecstarResult(rawLog);
+    const retries = Number(process.env.SPECSTAR_RATE_LIMIT_RETRIES ?? 6);
+    const waitMs = Number(process.env.SPECSTAR_RATE_LIMIT_WAIT_MS ?? 60000);
+    for (let attempt = 1; attempt <= retries && result.code !== 0 && !extracted && isRateLimited(rawLog); attempt++) {
+      process.stderr.write(
+        `specstar: ${this.kind} ${request.model} is rate limited; retry ${attempt}/${retries} in ${Math.round(waitMs / 1000)}s\n`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      result = await sandbox.exec(invocation.command, invocation.args, invocation.env);
+      rawLog = `${result.stdout}\n${result.stderr}`;
+      extracted = extractSpecstarResult(rawLog);
+    }
     if (result.code !== 0 && !extracted) {
       const tail = (result.stderr || result.stdout).slice(-2000);
       throw new SpecstarError(
@@ -198,6 +217,11 @@ class CodingCliRunner implements AgentRunner {
       command: [invocation.command, ...invocation.args],
     };
   }
+}
+
+/** Free-tier and provider rate limits (HTTP 429). Specstar waits and reruns the agent. */
+export function isRateLimited(log: string): boolean {
+  return /provider\.free-limit|FreeUsageLimitError|"status":\s*429|rate.?limit/i.test(log);
 }
 
 async function resolveScriptedAction(request: AgentRequest, cloneDir: string): Promise<ScriptedAction> {

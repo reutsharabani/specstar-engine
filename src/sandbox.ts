@@ -41,7 +41,7 @@ export interface Sandbox {
   dockerAvailable: boolean;
   fallbackReason?: string;
   lastCommand: string[];
-  exec(command: string, args: string[]): Promise<ExecResult>;
+  exec(command: string, args: string[], env?: Record<string, string>): Promise<ExecResult>;
   applyScripted(action: ScriptedPayload): Promise<ExecResult>;
 }
 
@@ -58,6 +58,7 @@ export function dockerRunArgs(input: {
   network?: "none" | "egress";
   proxy?: string;
   egressHosts?: string[];
+  env?: Record<string, string>;
 }): string[] {
   const network = input.network ?? "none";
   const args = ["docker", "run", "--rm", "--network", network === "none" ? "none" : "bridge"];
@@ -71,6 +72,9 @@ export function dockerRunArgs(input: {
     if (input.egressHosts && input.egressHosts.length > 0) {
       args.push("-e", `SPECSTAR_EGRESS_HOSTS=${input.egressHosts.join(",")}`);
     }
+  }
+  for (const [key, value] of Object.entries(input.env ?? {})) {
+    args.push("-e", `${key}=${value}`);
   }
   args.push(
     "-e",
@@ -115,7 +119,7 @@ export async function describeSandbox(): Promise<{
       scripted: dockerRunArgs({ ...example, command: ["node", ".specstar/task/entry.cjs"] }),
       claude: dockerRunArgs({ ...example, command: [claude.command, ...claude.args] }),
       codex: dockerRunArgs({ ...example, command: [codex.command, ...codex.args] }),
-      opencode: dockerRunArgs({ ...example, command: [opencode.command, ...opencode.args] }),
+      opencode: dockerRunArgs({ ...example, env: opencode.env, command: [opencode.command, ...opencode.args] }),
     },
     egress: {
       scripted: dockerRunArgs({
@@ -240,7 +244,7 @@ export async function createSandbox(input: {
     PORT: String(input.port),
   });
 
-  async function runInDocker(command: string[]): Promise<ExecResult> {
+  async function runInDocker(command: string[], env?: Record<string, string>): Promise<ExecResult> {
     if (network === "egress" && egressHosts.length === 0) {
       throw new SpecstarError(
         'network = "egress" needs egress_hosts, for example "api.anthropic.com,api.openai.com". Refusing to open unrestricted outbound access.',
@@ -259,6 +263,7 @@ export async function createSandbox(input: {
           network,
           proxy: `http://specstar-proxy:${proxy.port}`,
           egressHosts,
+          env,
         });
         lastCommand = argv;
         return await exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
@@ -272,6 +277,7 @@ export async function createSandbox(input: {
       port: input.port,
       command,
       network: "none",
+      env,
     });
     lastCommand = argv;
     return exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
@@ -286,21 +292,22 @@ export async function createSandbox(input: {
     get lastCommand() {
       return lastCommand;
     },
-    async exec(command: string, args: string[]): Promise<ExecResult> {
+    async exec(command: string, args: string[], env?: Record<string, string>): Promise<ExecResult> {
       if (input.remote?.host && input.mode !== "docker") {
         const target = input.remote.user ? `${input.remote.user}@${input.remote.host}` : input.remote.host;
-        const remoteCmd = `cd ${shellQuote(input.cloneDir)} && ${shellQuote(command)} ${args.map(shellQuote).join(" ")}`;
+        const envPrefix = Object.entries(env ?? {}).map(([key, value]) => `${key}=${shellQuote(value)} `).join("");
+        const remoteCmd = `cd ${shellQuote(input.cloneDir)} && ${envPrefix}${shellQuote(command)} ${args.map(shellQuote).join(" ")}`;
         const sshArgs = ["-o", "BatchMode=yes"];
         if (input.remote.identity) sshArgs.push("-i", input.remote.identity);
         sshArgs.push(target, "bash", "-lc", remoteCmd);
         lastCommand = ["ssh", ...sshArgs];
         return exec("ssh", sshArgs, { env: envFor(process.env), timeoutMs: 300000 });
       }
-      if (input.mode === "docker") return runInDocker([command, ...args]);
+      if (input.mode === "docker") return runInDocker([command, ...args], env);
       lastCommand = [command, ...args];
       return exec(command, args, {
         cwd: input.cloneDir,
-        env: envFor(process.env),
+        env: envFor({ ...process.env, ...env }),
         timeoutMs: 300000,
       });
     },

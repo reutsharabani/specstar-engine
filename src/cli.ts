@@ -304,7 +304,7 @@ function helpText(): string {
   return `Specstar — blind spec-driven development (milestone 1)
 
 Usage:
-  specstar init [--repo dir]
+  specstar init [--repo dir] [--no-sample]
   specstar start [--port 4310] [--repo dir]
   specstar serve [--port 4310] [--repo dir] [--unsafe-local]
   specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start] [--unsafe-local]

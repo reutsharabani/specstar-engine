@@ -1,182 +1,159 @@
 # Specstar
 
-<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo. Live opencode/big-pickle in Docker, egress limited to opencode.ai. 1:49." width="720"></a>
+<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo: a task app built from three specs by a live free model in Docker." width="720"></a>
 
-The demo is [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) (1:49, 1280×720). Agents ran in Docker with `network = "egress"` and `egress_hosts = "opencode.ai"`. The model is OpenCode's free `opencode/big-pickle`, with no API key. Trailers say `Implementor-Model: opencode/big-pickle` and `Tester-Model: opencode/big-pickle`. Model waits are shown at 8×. The clock is real elapsed time and finishes near 07:40.
+**Demo** · [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) · 2:59 · a small task app in three specs: core module → saved CLI → tags and filters. Live `opencode/big-pickle` in Docker, egress only to `opencode.ai`, plans approved in the studio. Model work at 46×, free-tier rate-limit waits (43 retries) at 160×; the clock is real time (~56 min). All 19 blackbox cases pass at the end.
 
-Specstar runs a feature from a written spec to a merge on `main`. Four agents share the spec and nothing else: a sanity checker, an implementor, a tester, and a verifier. Each agent gets a plain export of one commit, with no `.git` directory. Specstar diffs that tree, enforces directory ownership, and makes the commit itself. When the new blackbox suite fails, Specstar opens a risk-graded spec PR against the original feature branch instead of patching the code in place.
+```mermaid
+flowchart LR
+  S[spec] --> A[Sanity] --> G{plan gate}
+  G --> I[Implementor<br/>app only] & T[Tester<br/>tests/ only]
+  I & T --> V[Verifier<br/>runs every case]
+  V -- pass --> M[(main + trailers)]
+  V -- fail --> P[spec PR<br/>risk-graded] --> G
+```
 
-Milestone 1 is the local engine: Git-committed prompts, the four agents, git-less workspaces, a Docker sandbox with the network off, directory ownership, the spec-PR loop, and a daemon on `127.0.0.1:4310`.
+Four agents share the spec and nothing else. Each gets a plain export of one commit, with no `.git`. Specstar diffs the tree, enforces ownership, and commits.
 
 ## Requirements
 
-- Node.js 22 or newer
-- Git, on the machine running Specstar. Agents do not get a git binary in their workspace.
-- Docker. Agent commands run in `sandbox/Dockerfile` with `--network none`. Without a daemon, Specstar stops. `--unsafe-local` is the explicit dev/CI escape hatch and prints a warning.
-- One of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex CLI](https://learn.chatgpt.com/docs/non-interactive-mode), or [OpenCode](https://opencode.ai/docs/cli/commands) when you want a live coding agent. The default runner is OpenCode's free model `opencode/big-pickle`, and the scripted runner is the fallback when that binary is missing.
+| Need | Why |
+| --- | --- |
+| Node.js 22+ and Git | Specstar itself. Agents get no git. |
+| Docker | Agents run in `sandbox/Dockerfile` (built on first run). No daemon → Specstar stops. `--unsafe-local` is the dev/CI escape hatch and warns. |
+| OpenCode on `PATH` (optional) | Default runner, free `opencode/big-pickle`, no key. Missing → the `scripted` fallback runs. Claude Code and Codex work too. |
 
 ## Quick start
 
-One command path, no API key required. `specstar init` writes:
-
-- four agent prompts in `.specstar/prompts/`
-- `.specstar/config.toml` with runner `opencode`, model `opencode/big-pickle`, and `fallback_runner = "scripted"`
-- ownership: the implementor may not touch `tests/`, `features/`, or `.specstar/`; the tester may only touch `tests/`
-- a sample spec, `features/0001-hello-specstar.md`
-- `[remote] transport = "local"` with an empty host
-
-If the `opencode` binary is not on `PATH`, Specstar runs the scripted fallback instead of failing. That fallback turns the feature text into `src/NNNN-feature.txt` and a blackbox check under `tests/`.
-
 ```bash
-npm install
-npm run build
-node dist/cli.js init
-node dist/cli.js serve
-# open http://127.0.0.1:4310 and use Composer, or:
-node dist/cli.js feature new greet --title "Greet by name"
-node dist/cli.js approve
+npm install && npm run build && npm link   # puts `specstar` on PATH
+cd my-project && git init
+specstar init                      # --no-sample skips features/0001-hello-specstar.md
+# live models need egress to their provider:
+sed -i 's/^network = "none"/network = "egress"/; s/^egress_hosts = ""/egress_hosts = "opencode.ai"/' .specstar/config.toml
+git commit -qam "Allow egress to opencode.ai"
+specstar serve                     # http://127.0.0.1:4310 → Composer → Approvals
 ```
 
-If Docker is not installed, add `--unsafe-local` to `serve`, `feature new`, and `approve`. Specstar prints a warning and runs the agents on this machine. That is the only local path. There is no silent fallback.
+`init` writes and commits:
+
+| File | Default |
+| --- | --- |
+| `.specstar/prompts/*.md` | four agent prompts |
+| `.specstar/config.toml` | runner `opencode`, model `opencode/big-pickle`, `fallback_runner = "scripted"` |
+| | `network = "none"`, `egress_hosts = ""`, `auto_approve_plans = false` |
+| | ownership: implementor not in `tests/ features/ .specstar/`; tester only in `tests/` |
+| | `[remote] transport = "local"`, `host = ""` |
+| `features/0001-hello-specstar.md` | sample spec (skip with `--no-sample`) |
+
+CLI instead of the studio:
+
+```bash
+specstar feature new greet --title "Greet by name" --body-file greet.md
+specstar approve        # plan gate, or merge an open spec PR
+```
+
+Free-tier rate limits (HTTP 429) are retried: `SPECSTAR_RATE_LIMIT_RETRIES` (default 6) × `SPECSTAR_RATE_LIMIT_WAIT_MS` (default 60000).
 
 ## Isolation
 
-Agents never see `.git`. Specstar exports the base commit with `git archive`, runs the agent in that directory, diffs the result, and rejects an ownership violation before it creates a commit. The implementor may not touch `tests/`, `features/`, or `.specstar/`. The tester may only touch `tests/`. Specstar writes the commit and the land trailers.
+| | Implementor | Tester | Verifier / Sanity |
+| --- | --- | --- | --- |
+| Sees | `git archive` of `main`, no `.git` | same | merged tree |
+| May write | app tree (not `tests/ features/ .specstar/`) | `tests/` only | nothing |
+| Network | `--network none`, or `egress` via allowlist | same | same |
 
-The container default is `docker run --network none`. Live model calls need `network = "egress"`. Specstar then allows HTTPS only to `egress_hosts`, through a CONNECT proxy on port 443. An empty allowlist is refused. The free OpenCode model uses:
+Specstar diffs each tree, rejects ownership violations, and makes every commit itself.
 
 ```toml
-network = "egress"
-egress_hosts = "opencode.ai"
+network = "egress"            # default "none"
+egress_hosts = "opencode.ai"  # HTTPS CONNECT on 443 only; empty list is refused
 ```
 
-Add `api.anthropic.com` or `api.openai.com` only when that agent's runner is Claude or Codex.
+Add `api.anthropic.com` or `api.openai.com` only for Claude or Codex roles. In the container, OpenCode runs with web search, web fetch, and questions denied (`OPENCODE_CONFIG_CONTENT`), since a headless run cannot answer them.
 
-`--unsafe-local` skips the container. Use it for dev and CI when Docker is absent. Do not use it on a repository you do not trust.
+`--unsafe-local` skips Docker, prints a warning, and runs agents on this machine. Dev and CI only; never on a repo you do not trust.
 
-Switch a role to Claude Code or Codex when you have those CLIs:
-
-```bash
-node dist/cli.js agent set implementor --runner claude --model claude-sonnet-4-5
-node dist/cli.js agent set tester --runner codex --model gpt-5.4
-```
-
-To run a capable agent on another machine, set SSH in `.specstar/config.toml`. Specstar keeps the git clone locally and runs only the coding CLI over SSH, on a host that can see the same clone path:
+Remote builder (off until you set it):
 
 ```toml
 [remote]
-transport = "ssh"
-host = "builder.local"
+transport = "ssh"          # default "local"
+host = "builder.local"     # default ""
 user = "specstar"
 identity = "~/.ssh/specstar_ed25519"
 ```
 
-The checked-in default is `transport = "local"` and `host = ""`. The example host above is not active until you change those values.
+Specstar keeps the clone locally and runs only the coding CLI over SSH, on a host that sees the same path.
 
-## Run it locally
-
-```bash
-npm install
-npm run build
-node dist/cli.js init
-node dist/cli.js feature new my-feature --title "Say what the user can observe"
-node dist/cli.js status
-node dist/cli.js approve
-```
-
-`init` writes `.specstar/config.toml` and the four prompts under `.specstar/prompts/`, and commits them. `feature new` creates `features/NNNN-slug.md` on `refs/specstar/feat/NNNN` and runs until the plan gate. `approve` continues execution and verification. A passing run merges to `main` with these trailers:
+## Landing and spec PRs
 
 ```
 Feature: 0001
 Feature-Revision: 1
-Prompts-Commit: <git sha of .specstar/prompts>
+Prompts-Commit: <sha of .specstar/prompts>
 Specstar-Run: <run id>
 Implementor-Model: <model>
 Tester-Model: <model>
 Verifier-Result: pass
 ```
 
-A failing run opens `refs/specstar/suggest/<id>/<n>` whose parent is the feature branch. `approve` merges that suggestion back onto `refs/specstar/feat/<id>` and starts the next cycle. Set `auto_merge_max_risk` to `low`, `medium`, or `high` to merge suggestions at or below that risk automatically, up to `max_auto_rounds`. The default is `none` (always manual).
+A failing suite opens `refs/specstar/suggest/<id>/<n>` (risk `low`/`medium`/`high`) against the feature branch. Merge it in Approvals or with `specstar approve`; the next round starts. `auto_merge_max_risk` (default `none`) and `max_auto_rounds` allow auto-merge.
 
-## Web studio
+## Studio and CLI
 
-`specstar serve` is the studio, not only an API. Open [http://127.0.0.1:4310](http://127.0.0.1:4310) for the pipeline board, feature timeline, composer, spec-PR approvals, agent prompt editor, and sandbox inspector. The page is served by the daemon. It does not load a CDN. Live runs arrive on `GET /api/events`.
+`specstar serve` → [http://127.0.0.1:4310](http://127.0.0.1:4310): Pipeline, Features, Composer, Approvals, Agents, Sandbox. No CDN; live runs on `GET /api/events`.
 
-```bash
-node dist/cli.js serve
-# http://127.0.0.1:4310
-```
-
-## Terminal studio
-
-```bash
-node dist/cli.js status
-node dist/cli.js log
-node dist/cli.js ui
-node dist/cli.js dashboard --once
-```
-
-`status` draws the four-stage pipeline, the feature stream, open spec PRs, the agent table, and the sandbox mode. `log` is the provenance timeline: each feature, its supersedes list, and the land trailers. `ui` (alias `dashboard`) is a full-screen view. Keys: `1`–`5` or `h`/`l` to switch Pipeline, Features, Spec PRs, Agents, and Sandbox; `j`/`k` to select; `q` to quit. `--once`, a pipe, or `NO_COLOR=1` prints a single frame and exits.
-
-Leave the daemon up and drive the same flow over HTTP:
-
-```bash
-node dist/cli.js serve
-# listens on http://127.0.0.1:4310
-```
-
-| Method | Path | What it does |
-| --- | --- | --- |
-| GET | `/api/health` | Liveness, milestone 1 |
-| GET | `/api/events` | Server-sent events for the run |
-| GET | `/api/status` | Recent runs |
-| POST | `/api/features` | Create a feature and start it |
-| POST | `/api/runs/:id/approve` | Pass the current gate |
-| PUT | `/api/agents/:name/prompt` | Commit a new prompt |
-
-`specstar start` initializes the repo if needed, then serves.
-
-## Agents, models, and prompts
-
-```bash
-node dist/cli.js agent set implementor --model claude-sonnet-4-5 --runner claude
-node dist/cli.js agent set tester --model gpt-5.4 --runner codex
-node dist/cli.js agent set verifier --model opencode/claude-sonnet-4-5 --runner opencode
-node dist/cli.js agent prompt implementor --file ./my-implementor.md
-```
-
-Prompt edits are their own commits. Each agent keeps its own model and runner. Runners:
-
-| Runner | Command Specstar executes |
+| Command | Shows / does |
 | --- | --- |
-| `scripted` | Applies JSON actions from `SPECSTAR_SCRIPTED_DIR/<feature>/r<round>/` or a `specstar-scripted` fence in the feature. No network. |
+| `specstar init [--no-sample]` | scaffold and commit config, prompts, sample spec |
+| `specstar serve` / `start` | studio + API (`start` inits first) |
+| `specstar feature new <slug> --title … --body-file …` | create spec, run to the plan gate |
+| `specstar approve [run]` | pass the plan gate or merge the open spec PR |
+| `specstar status` | pipeline, features, spec PRs, agents, sandbox |
+| `specstar log` | provenance timeline with trailers |
+| `specstar ui` | full-screen view (`1`–`5`, `j`/`k`, `q`); `--once` prints one frame |
+| `specstar agent set <agent> --runner … --model …` | per-role runner and model |
+| `specstar agent prompt <agent> --file …` | prompt edit as its own commit |
+| `specstar sandbox doctor` / `probe` | Dockerfile + docker argv / run a test container |
+| `specstar runner argv --runner … --model …` | print the exact coding-CLI argv |
+
+`serve`, `feature new`, `approve`, and `sandbox probe` accept `--unsafe-local`.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| GET | `/api/health` | liveness |
+| GET | `/api/events` | server-sent run events |
+| GET | `/api/status` | recent runs |
+| POST | `/api/features` | create and start a feature |
+| POST | `/api/runs/:id/approve` | pass the current gate |
+| POST | `/api/spec-prs/:id/:n/merge` | merge a spec PR |
+| PUT | `/api/agents/:name/prompt` | commit a new prompt |
+
+## Runners
+
+| Runner | Argv |
+| --- | --- |
+| `opencode` (default) | `opencode run --format json --auto --model <model> --standalone <prompt>` |
 | `claude` | `claude --print --output-format stream-json --verbose --permission-mode bypassPermissions --model <model>` |
 | `codex` | `codex exec --json --sandbox workspace-write --skip-git-repo-check --model <model>` |
-| `opencode` | `opencode run --format json --auto --model <model>` |
+| `scripted` | JSON actions from `SPECSTAR_SCRIPTED_DIR` or a `specstar-scripted` fence. No network. |
 
-Put the API key in the environment those CLIs already use (`ANTHROPIC_API_KEY`, Codex login, or the provider key OpenCode expects). Specstar reads a `specstar-result` JSON fence from the stream.
+```bash
+specstar agent set implementor --runner claude --model claude-sonnet-4-5
+specstar agent set tester --runner codex --model gpt-5.4
+```
+
+Keys stay in the env those CLIs already use. Specstar reads a `specstar-result` JSON fence from the output.
 
 ## Docker sandbox
 
-Agents run in `sandbox/Dockerfile`. The image does not copy the repository. A run mounts only the exported tree:
+`sandbox/Dockerfile`: Debian, Node, Python 3, OpenCode. Built as `specstar-sandbox:m1` on first run. It copies nothing from the repo; a run mounts only the exported tree:
 
 ```bash
-docker run --rm --network none \
-  -e SPECSTAR_SANDBOX_PORT=<port> -e PORT=<port> \
-  -v <agent-tree>:/work -w /work \
-  specstar-sandbox:m1 \
-  node .specstar/task/entry.cjs
+docker run --rm --network none -e SPECSTAR_SANDBOX_PORT=<port> -e PORT=<port> \
+  -v <agent-tree>:/work -w /work specstar-sandbox:m1 <agent argv>
 ```
-
-Coding CLIs use the same shape with their own argv. The image is Debian with Git, Python 3, and Node. Install Claude Code, Codex, or OpenCode into a derived image when those runners should execute inside the container. Git in the image is unused by the agent workspace: the mount has no `.git`.
-
-```bash
-node dist/cli.js sandbox doctor
-node dist/cli.js sandbox probe
-node dist/cli.js sandbox probe --unsafe-local
-```
-
-`doctor` prints the Dockerfile and the docker argv, including the egress form. `probe` runs a container when Docker is available. Without Docker it exits with an error unless `--unsafe-local` is set.
 
 ## Tests
 
@@ -184,15 +161,17 @@ node dist/cli.js sandbox probe --unsafe-local
 npm test
 ```
 
-The tests in `tests/` are blackbox: they create temporary Git repositories and drive the `specstar` CLI and the HTTP daemon. They cover git-less agent trees, directory ownership at diff time, a missing Docker daemon, prompt commits and trailers, a three-feature run with a spec-PR loopback and a `supersedes` change, the SSE lifecycle, and the Docker command line. `tests/manifest.json` is the suite the verifier runs when Specstar is pointed at this repository. The suite passes `--unsafe-local` when this machine has no Docker daemon.
+Blackbox: temp Git repos driven through the CLI and the daemon, with `--unsafe-local` and fake or scripted runners. Covers git-less trees, ownership, missing Docker, trailers, a three-feature run with a spec-PR loopback, SSE, Docker argv, and rate-limit retries. Run it with no `opencode` on `PATH` so agents use the scripted fallback.
 
 ## Layout
 
-- `features/NNNN-slug.md` — feature specs. In-progress specs live on `refs/specstar/feat/<id>` until they land.
-- `.specstar/prompts/*.md` — the four agent prompts, committed.
-- `.specstar/config.toml` — port, sandbox, auto-merge policy, per-agent model and runner.
-- `tests/manifest.json` — blackbox cases. A case belongs to a feature id. The tester may change a case only when the active feature supersedes that id.
-- `sandbox/Dockerfile` — the agent image.
+| Path | What |
+| --- | --- |
+| `features/NNNN-slug.md` | specs (in progress on `refs/specstar/feat/<id>`) |
+| `.specstar/prompts/*.md` | the four prompts |
+| `.specstar/config.toml` | port, sandbox, network, auto-merge, per-agent runner and model |
+| `tests/manifest.json` | blackbox cases, each owned by a feature id |
+| `sandbox/Dockerfile` | agent image |
 
 ## License
 

@@ -173,3 +173,42 @@ test("claude headless adapter is invoked with stream-json flags and its edits ca
     await remove(bin);
   }
 });
+
+test("a rate-limited coding CLI is retried instead of failing the run", async () => {
+  const dir = await tempDir("ratelimit-");
+  const bin = await tempDir("ratelimit-bin-");
+  const state = await tempDir("ratelimit-state-");
+  try {
+    const init = await specstar(["init", "--no-sample", "--repo", dir, "--json"]);
+    assert.equal(init.code, 0, init.stderr);
+    const set = await specstar(["agent", "set", "sanity", "--model", "free-model", "--runner", "opencode", "--repo", dir, "--json"], { cwd: dir });
+    assert.equal(set.code, 0, set.stderr);
+    const fake = [
+      "#!/usr/bin/env node",
+      "import { existsSync, writeFileSync } from 'node:fs';",
+      "const flag = process.env.SPECSTAR_FAKE_STATE + '/limited-once';",
+      "if (!existsSync(flag)) {",
+      "  writeFileSync(flag, '1');",
+      "  process.stdout.write(JSON.stringify({ type: 'error', error: { type: 'provider.free-limit', status: 429 } }) + '\\n');",
+      "  process.exit(1);",
+      "}",
+      "const fence = String.fromCharCode(96).repeat(3);",
+      "process.stdout.write(fence + 'specstar-result\\n' + JSON.stringify({ ok: true, summary: 'clear', anchors: [] }) + '\\n' + fence + '\\n');",
+      "",
+    ].join("\n");
+    await writeFile(join(bin, "opencode"), fake);
+    await chmod(join(bin, "opencode"), 0o755);
+    const bodyFile = join(state, "body.md");
+    await writeFile(bodyFile, featureBody({ title: "Rate limit", criteria: ["`src/x.txt` exists."], contract: ["Command `test -f src/x.txt` exits 0."], anchors: ["file:src/x.txt"] }));
+    const run = await specstar(["feature", "new", "rate-limit", "--body-file", bodyFile, "--repo", dir, "--json"], {
+      cwd: dir,
+      env: { PATH: `${bin}:${process.env.PATH}`, SPECSTAR_FAKE_STATE: state, SPECSTAR_RATE_LIMIT_WAIT_MS: "10" },
+    });
+    assert.match(run.stderr, /rate limited; retry 1\/6/);
+    assert.doesNotMatch(run.stdout + run.stderr, /opencode exited 1/);
+  } finally {
+    await remove(dir);
+    await remove(bin);
+    await remove(state);
+  }
+});
