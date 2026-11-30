@@ -193,3 +193,7 @@ The tests in `tests/` are blackbox: they create temporary Git repositories and d
 - `.specstar/config.toml` — port, sandbox, auto-merge policy, per-agent model and runner.
 - `tests/manifest.json` — blackbox cases. A case belongs to a feature id. The tester may change a case only when the active feature supersedes that id.
 - `sandbox/Dockerfile` — the agent image.
+
+## License
+
+Use and contribute only; no forks or selling. See [LICENSE](LICENSE).
