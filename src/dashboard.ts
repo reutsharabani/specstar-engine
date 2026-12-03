@@ -1,11 +1,13 @@
 import { AGENT_NAMES } from "./config.js";
 import type { FeatureView, StudioSnapshot } from "./studio.js";
 import { loadStudio } from "./studio.js";
+import { loadBehaviours, type BehavioursReport, type FeatureBehaviours, type AnchorStatus } from "./behaviours.js";
+import { pipelineSteps, type Step } from "./steps.js";
 import { clip, colorEnabled, paint, termSize, visibleLength } from "./term.js";
 
 type Tab = (typeof TABS)[number];
 
-const TABS = ["Pipeline", "Features", "Approvals", "Agents", "Sandbox"] as const;
+const TABS = ["Pipeline", "Features", "Behaviours", "Approvals", "Agents", "Sandbox"] as const;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export async function renderStatus(repo: string, width = termSize().width): Promise<string> {
@@ -33,10 +35,11 @@ export async function runInteractive(repo: string): Promise<void> {
   let selected = 0;
   let tick = 0;
   let studio = await loadStudio(repo);
+  let report = await loadBehaviours(repo, studio).catch(() => null);
   let closed = false;
   const draw = () => {
     const { width, height } = termSize();
-    const lines = viewLines(studio, TABS[view], selected, width, height, tick);
+    const lines = viewLines(studio, TABS[view], selected, width, height, tick, report);
     process.stdout.write(`\x1b[H\x1b[2J${lines.join("\n")}`);
   };
   draw();
@@ -45,8 +48,9 @@ export async function runInteractive(repo: string): Promise<void> {
     if (!closed) draw();
   }, 120);
   const refresh = setInterval(() => {
-    loadStudio(repo).then((next) => {
+    loadStudio(repo).then(async (next) => {
       studio = next;
+      report = await loadBehaviours(repo, next).catch(() => report);
     }).catch(() => undefined);
   }, 1500);
   await new Promise<void>((resolve) => {
@@ -59,7 +63,7 @@ export async function runInteractive(repo: string): Promise<void> {
       }
       if (key === "h" || key === "\u001b[D") view = (view + TABS.length - 1) % TABS.length;
       else if (key === "l" || key === "\u001b[C" || key === "\t") view = (view + 1) % TABS.length;
-      else if (key >= "1" && key <= "5") view = Number(key) - 1;
+      else if (key >= "1" && key <= "6") view = Number(key) - 1;
       else if (key === "j" || key === "\u001b[B") selected += 1;
       else if (key === "k" || key === "\u001b[A") selected = Math.max(0, selected - 1);
       const max = count(studio, TABS[view]);
@@ -109,8 +113,8 @@ function onceLines(studio: StudioSnapshot, width: number, tick: number): string[
     "",
     "Pipeline",
     fit(pipe(studio, on, tick, width), width),
-    fit(`${spin(tick, on)} Implementor   app`, width),
-    fit(`${spin(tick, on)} Tester        tests/`, width),
+    ...rejectionLines(studio, width, on),
+    ...agentRows(studio, on, tick, width),
     "",
     "Features",
     ...[...studio.features].reverse().map((feature) => featureLine(feature, width, on, tick, false)),
@@ -119,7 +123,7 @@ function onceLines(studio: StudioSnapshot, width: number, tick: number): string[
   ];
 }
 
-function viewLines(studio: StudioSnapshot, view: Tab, selected: number, width: number, height: number, tick: number): string[] {
+function viewLines(studio: StudioSnapshot, view: Tab, selected: number, width: number, height: number, tick: number, report: BehavioursReport | null = null): string[] {
   const on = colorEnabled();
   const tabs = TABS.map((name, index) => (name === view ? paint(` ${index + 1} ${name} `, "1;30;43", on) : ` ${index + 1} ${name} `)).join("");
   const landed = studio.features.filter((feature) => feature.status === "landed").length;
@@ -128,22 +132,23 @@ function viewLines(studio: StudioSnapshot, view: Tab, selected: number, width: n
     fit(`${led(true, on, tick)} ${studio.branch} ${studio.headShort ?? "—"}  ${bar(landed, Math.max(1, studio.features.length), 10)}`, width),
     "",
   ];
-  const body = tabBody(studio, view, selected, width, on, tick);
+  const body = tabBody(studio, view, selected, width, on, tick, report);
   const lines = [...head, ...body];
   while (lines.length < height - 1) lines.push("");
-  lines.push(fit(paint("q quit   h l views   j k select", "2", on), width));
+  lines.push(fit(paint("q quit · h/l view · j/k pick · 1-6 jump", "2", on), width));
   return lines.slice(0, height).map((line) => fit(line, width));
 }
 
-function tabBody(studio: StudioSnapshot, view: Tab, selected: number, width: number, on: boolean, tick: number): string[] {
+function tabBody(studio: StudioSnapshot, view: Tab, selected: number, width: number, on: boolean, tick: number, report: BehavioursReport | null = null): string[] {
+  if (view === "Behaviours") return report ? behaviourLines(report, selected, width, on) : ["…"];
   if (view === "Pipeline") {
     return [
       "Pipeline",
       "",
       fit(pipe(studio, on, tick, width), width),
+      ...rejectionLines(studio, width, on),
       "",
-      fit(`${mark(selected === 0, on)} ${spin(tick, on)} Implementor  app`, width),
-      fit(`${mark(selected === 1, on)} ${spin(tick, on)} Tester       tests/`, width),
+      ...agentRows(studio, on, tick, width),
       "",
       fit(`${led(true, on, tick)} Verifier`, width),
       fit(`${led(true, on, tick)} main`, width),
@@ -178,11 +183,84 @@ function tabBody(studio: StudioSnapshot, view: Tab, selected: number, width: num
   ];
 }
 
+const STEP_LABEL: Record<string, string> = { sanity: "Sanity", plan: "Plan", implement: "Impl", test: "Test", verify: "Verify", land: "Land" };
+
+function agentRows(studio: StudioSnapshot, on: boolean, tick: number, width: number): string[] {
+  const steps = pipelineSteps(studio.runs[0]);
+  const of = (key: string) => stepCell(steps.find((step) => step.key === key) as Step, on, tick, false);
+  return [fit(`${of("implement")} Implementor   app`, width), fit(`${of("test")} Tester        tests/`, width)];
+}
+
+function stepCell(step: Step, on: boolean, tick: number, label: boolean): string {
+  const name = label ? ` ${STEP_LABEL[step.key]}` : "";
+  if (step.state === "done") return paint("✓", "32", on) + name;
+  if (step.state === "fail") return paint("✗", "1;31", on) + paint(name, "31", on);
+  if (step.state === "wait") return led(true, on, tick) + name;
+  if (step.state === "active") return spin(tick, on) + name;
+  return paint("○", "2", on) + paint(name, "2", on);
+}
+
 function pipe(studio: StudioSnapshot, on: boolean, tick: number, width: number): string {
-  const active = studio.runs[0]?.status === "running" || studio.runs[0]?.status === "waiting";
-  const dot = (name: string) => `${active ? spin(tick, on) : led(true, on, tick)} ${name}`;
-  if (width < 72) return `${dot("Sanity")} ${dot("Impl")} ${dot("Test")}`;
-  return `${dot("Sanity")} ━ ${dot("Implementor")} ━ ${dot("Tester")} ━ ${dot("Verifier")} ━ ${led(true, on, tick)} main`;
+  const steps = pipelineSteps(studio.runs[0]);
+  const joiner = paint(" ─ ", "2", on);
+  const full = steps.map((step) => stepCell(step, on, tick, true)).join(joiner);
+  if (visibleLength(full) <= width) return full;
+  return steps.map((step) => stepCell(step, on, tick, false)).join(" ");
+}
+
+/** Red rejection block: failed cases, risk, forbidden paths. Mirrors the web Rejected state. */
+function rejectionLines(studio: StudioSnapshot, width: number, on: boolean): string[] {
+  const run = studio.runs[0];
+  const r = run?.rejection;
+  if (!r || (run.stage !== "need_spec_merge" && run.stage !== "failed")) return [];
+  const head = `✗ Rejected · ${r.step}${r.risk ? ` · risk ${r.risk}` : ""}${r.dismissed ? " · dismissed" : ""}`;
+  const lines = ["", fit(paint(head, "1;31", on), width)];
+  for (const item of (r.failed ?? []).slice(0, 4)) lines.push(fit(`  ${paint("✗", "31", on)} ${item.id}  ${paint(item.line, "2", on)}`, width));
+  if (r.paths?.length) lines.push(fit(`  ${paint("✗", "31", on)} ${r.paths.slice(0, 4).join("  ")}`, width));
+  if (!r.failed?.length && !r.paths?.length) lines.push(fit(`  ${paint("✗", "31", on)} ${flat(r.summary)}`, width));
+  if (run.stage === "need_spec_merge") lines.push(fit(paint("  specstar spec-pr merge|reject " + run.featureId, "2", on), width));
+  return lines;
+}
+
+const STATUS_GLYPH: Record<AnchorStatus, [string, string]> = {
+  pass: ["✓", "32"],
+  fail: ["✗", "31"],
+  unrun: ["◌", "33"],
+  untested: ["○", "2"],
+};
+
+function behaviourLines(report: BehavioursReport, selected: number, width: number, on: boolean): string[] {
+  const t = report.totals;
+  const lines = [
+    fit(`Behaviours  ${bar(t.anchors - t.untested, Math.max(1, t.anchors), 10)} ${Math.round(t.coverage * 100)}%  ${paint(`✓${t.pass}`, "32", on)} ${paint(`✗${t.fail}`, "31", on)} ${paint(`○${t.untested}`, "2", on)}`, width),
+    "",
+  ];
+  const features = [...report.features].reverse();
+  features.forEach((feature, index) => {
+    lines.push(behaviourFeatureLine(feature, index === selected, width, on));
+    if (index === selected) {
+      for (const row of feature.anchors) {
+        const [glyph, code] = STATUS_GLYPH[row.status];
+        const via = row.cases[0] ? paint(`${row.cases[0].id}${row.cases[0].via === "name" ? " (by name)" : ""}`, "2", on) : paint("no case", "2", on);
+        lines.push(fit(`    ${paint(glyph, code, on)} ${row.anchor}  ${via}`, width));
+      }
+    }
+  });
+  return lines;
+}
+
+function behaviourFeatureLine(feature: FeatureBehaviours, picked: boolean, width: number, on: boolean): string {
+  const total = feature.anchors.length;
+  const covered = total - feature.untested;
+  const icon = feature.fail ? paint("✗", "31", on) : feature.untested === total && total ? paint("○", "2", on) : feature.pass === total && total ? paint("✓", "32", on) : paint("◌", "33", on);
+  const prefix = `${mark(picked, on)}${icon} ${feature.id} ${bar(covered, Math.max(1, total), 6)} ${covered}/${total}  `;
+  return fit(`${prefix}${clip(flat(feature.title), Math.max(0, width - visibleLength(prefix)))}`, width);
+}
+
+export async function renderBehaviours(repo: string, report?: BehavioursReport, featureId?: string, width = termSize().width): Promise<string> {
+  const data = report ?? (await loadBehaviours(repo));
+  const index = featureId ? [...data.features].reverse().findIndex((feature) => feature.id === featureId) : -1;
+  return behaviourLines(data, index, width, colorEnabled()).join("\n");
 }
 
 function featureLine(feature: FeatureView, width: number, on: boolean, tick: number, verbose: boolean): string {
@@ -217,7 +295,7 @@ function mark(onRow: boolean, enabled: boolean): string {
 }
 
 function count(studio: StudioSnapshot, view: Tab): number {
-  if (view === "Features") return Math.max(1, studio.features.length);
+  if (view === "Features" || view === "Behaviours") return Math.max(1, studio.features.length);
   if (view === "Agents") return AGENT_NAMES.length;
   if (view === "Approvals") return Math.max(1, studio.specPrs.length + studio.runs.filter((run) => run.status === "waiting").length);
   return 2;

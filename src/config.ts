@@ -19,6 +19,7 @@ export type Risk = "low" | "medium" | "high";
 export type MaxRisk = "none" | Risk;
 export type SandboxMode = "auto" | "docker" | "local";
 export type NetworkMode = "none" | "egress" | "ollama";
+export type SpecRewrite = "modify" | "off";
 
 export interface AgentConfig {
   model: string;
@@ -43,6 +44,7 @@ export interface Config {
   baseBranch: string;
   sandbox: SandboxMode;
   autoApprovePlans: boolean;
+  specRewrite: SpecRewrite;
   autoMergeMaxRisk: MaxRisk;
   maxAutoRounds: number;
   testTimeoutMs: number;
@@ -64,6 +66,7 @@ const RUNNERS = new Set<RunnerKind>(["scripted", "claude", "codex", "opencode"])
 const RISKS = new Set<MaxRisk>(["none", "low", "medium", "high"]);
 const SANDBOXES = new Set<SandboxMode>(["auto", "docker", "local"]);
 const NETWORKS = new Set<NetworkMode>(["none", "egress", "ollama"]);
+const REWRITES = new Set<SpecRewrite>(["modify", "off"]);
 
 export function configPath(repo: string): string {
   return join(repo, ".specstar", "config.toml");
@@ -81,6 +84,7 @@ export function defaultConfig(preset: Preset = "ollama"): Config {
     baseBranch: "main",
     sandbox: "auto",
     autoApprovePlans: false,
+    specRewrite: "modify",
     autoMergeMaxRisk: "none",
     maxAutoRounds: 3,
     testTimeoutMs: 600000,
@@ -113,6 +117,7 @@ export function configToToml(config: Config): string {
     base_branch: config.baseBranch,
     sandbox: config.sandbox,
     auto_approve_plans: config.autoApprovePlans,
+    spec_rewrite: config.specRewrite,
     auto_merge_max_risk: config.autoMergeMaxRisk,
     max_auto_rounds: config.maxAutoRounds,
     test_timeout_ms: config.testTimeoutMs,
@@ -181,6 +186,7 @@ export async function loadConfig(repo: string): Promise<Config> {
     baseBranch: stringField(parsed, "base_branch", base.baseBranch),
     sandbox: enumField(parsed, "sandbox", SANDBOXES, base.sandbox),
     autoApprovePlans: boolField(parsed, "auto_approve_plans", base.autoApprovePlans),
+    specRewrite: enumField(parsed, "spec_rewrite", REWRITES, base.specRewrite),
     autoMergeMaxRisk: enumField(parsed, "auto_merge_max_risk", RISKS, base.autoMergeMaxRisk),
     maxAutoRounds: numberField(parsed, "max_auto_rounds", base.maxAutoRounds),
     testTimeoutMs: numberField(parsed, "test_timeout_ms", base.testTimeoutMs),

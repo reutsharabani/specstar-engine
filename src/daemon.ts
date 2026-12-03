@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isAgentName, loadConfig, type RunnerKind } from "./config.js";
 import {
   approveRun,
+  dismissSpecPr,
   getRun,
   initRepo,
   launchFeature,
@@ -17,7 +18,8 @@ import {
   type RunState,
 } from "./pipeline.js";
 import { describeSandbox } from "./sandbox.js";
-import { loadStudio, previewFeature, specPrDiff, unifiedDiff } from "./studio.js";
+import { loadStudio, previewFeature, rewriteView, specPrDiff, unifiedDiff } from "./studio.js";
+import { loadBehaviours, runSuiteNow } from "./behaviours.js";
 import { packageRoot, SpecstarError } from "./util.js";
 
 interface BusEvent {
@@ -110,6 +112,19 @@ async function route(
     }));
     return;
   }
+  if (method === "GET" && path === "/api/behaviours") {
+    sendJson(res, 200, await loadBehaviours(repo));
+    return;
+  }
+  if (method === "POST" && path === "/api/behaviours/run") {
+    sendJson(res, 200, await runSuiteNow(repo));
+    return;
+  }
+  const rewriteGet = path.match(/^\/api\/features\/(\d{4})\/rewrite$/);
+  if (rewriteGet && method === "GET") {
+    sendJson(res, 200, await rewriteView(repo, rewriteGet[1]));
+    return;
+  }
   if (method === "GET" && path === "/api/events") {
     writeSse(req, res, recent, bus);
     return;
@@ -188,6 +203,7 @@ async function route(
       title: body.title ? String(body.title) : undefined,
       body: body.body ? String(body.body) : undefined,
       supersedes: Array.isArray(body.supersedes) ? body.supersedes.map(String) : undefined,
+      rewrite: body.rewrite === "off" || body.rewrite === "modify" ? body.rewrite : undefined,
     });
     if (body.start === false) {
       sendJson(res, 201, { feature, run: null });
@@ -252,6 +268,13 @@ async function route(
     const record = studio.specPrs.find((item) => item.featureId === specOne[1] && item.n === Number(specOne[2]));
     if (!record) throw new SpecstarError(`no spec PR ${specOne[1]}/${specOne[2]}`, "spec_pr_missing");
     sendJson(res, 200, { specPr: record });
+    return;
+  }
+
+  const specReject = path.match(/^\/api\/spec-prs\/(\d{4})\/(\d+)\/reject$/);
+  if (specReject && method === "POST") {
+    const run = await dismissSpecPr(repo, { featureId: specReject[1] }, emit);
+    sendJson(res, 200, { run });
     return;
   }
 

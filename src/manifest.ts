@@ -6,6 +6,7 @@ export interface CaseResult {
   id: string;
   feature: string;
   run: string;
+  anchors: string[];
   code: number;
   ok: boolean;
   output: string;
@@ -31,7 +32,7 @@ export async function runBlackboxSuite(repo: string, timeoutMs: number): Promise
       manifestPath,
     };
   }
-  let parsed: { runtime?: string; cases?: Array<{ id?: string; feature?: string; run?: string }> };
+  let parsed: { runtime?: string; cases?: Array<{ id?: string; feature?: string; run?: string; anchors?: unknown }> };
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
@@ -58,9 +59,10 @@ export async function runBlackboxSuite(repo: string, timeoutMs: number): Promise
     const run = String(item.run ?? "");
     const id = String(item.id ?? run);
     const feature = String(item.feature ?? "");
+    const anchors = Array.isArray(item.anchors) ? item.anchors.map(String) : [];
     if (!run) {
       ok = false;
-      results.push({ id, feature, run, code: 1, ok: false, output: "case has an empty run command" });
+      results.push({ id, feature, run, anchors, code: 1, ok: false, output: "case has an empty run command" });
       chunks.push(`FAIL ${id}: empty run command`);
       continue;
     }
@@ -68,7 +70,7 @@ export async function runBlackboxSuite(repo: string, timeoutMs: number): Promise
     const output = `${result.stdout}${result.stderr}`.trim();
     const caseOk = result.code === 0;
     if (!caseOk) ok = false;
-    results.push({ id, feature, run, code: result.code, ok: caseOk, output });
+    results.push({ id, feature, run, anchors, code: result.code, ok: caseOk, output });
     chunks.push(`${caseOk ? "PASS" : "FAIL"} ${id} (feature ${feature}) exit ${result.code}`);
     if (output) chunks.push(output);
   }

@@ -18,6 +18,8 @@ export interface AgentRequest {
   featureMarkdown: string;
   round: number;
   testOutput?: string;
+  /** Sanity only: may the agent rewrite the spec into Specstar structure? */
+  rewrite?: "modify" | "off";
 }
 
 export interface AgentResult {
@@ -26,6 +28,8 @@ export interface AgentResult {
   anchors: string[];
   risk?: Risk;
   specSuggestion?: string;
+  /** Sanity only, in modify mode: the whole feature file rewritten into Specstar structure. */
+  rewrittenSpec?: string;
   rawLog: string;
   sandboxPort?: string;
   command?: string[];
@@ -43,6 +47,7 @@ interface ScriptedAction {
   files?: Array<{ path: string; contents: string; mode?: string }>;
   risk?: Risk;
   specSuggestion?: string;
+  rewrittenSpec?: string;
   commitMessage?: string;
 }
 
@@ -109,6 +114,7 @@ export function composePrompt(request: AgentRequest, sandboxPort: number): strin
     `Model: ${request.model}`,
     `Feature: ${request.featureId}`,
     `Round: ${request.round}`,
+    ...(request.agent === "sanity" ? [`Spec-Rewrite: ${request.rewrite ?? "off"}`] : []),
     `Sandbox-Port: ${sandboxPort}`,
     "",
     request.prompt.trim(),
@@ -158,6 +164,7 @@ class ScriptedRunner implements AgentRunner {
         typeof parsed.specSuggestion === "string"
           ? parsed.specSuggestion
           : action.specSuggestion,
+      rewrittenSpec: typeof parsed.rewrittenSpec === "string" ? parsed.rewrittenSpec : action.rewrittenSpec,
       rawLog: applied.stdout,
       sandboxPort: typeof parsed.sandboxPort === "string" ? parsed.sandboxPort : undefined,
       command: sandbox.lastCommand,
@@ -213,6 +220,7 @@ class CodingCliRunner implements AgentRunner {
       risk: normalizeRisk(extracted.risk),
       specSuggestion:
         typeof extracted.specSuggestion === "string" ? extracted.specSuggestion : undefined,
+      rewrittenSpec: typeof extracted.rewrittenSpec === "string" ? extracted.rewrittenSpec : undefined,
       rawLog,
       command: [invocation.command, ...invocation.args],
     };
@@ -289,7 +297,7 @@ async function scaffoldAction(request: AgentRequest, cloneDir: string): Promise<
     };
   }
   if (request.agent === "tester") {
-    let manifest = { version: 1, runtime: "mixed", cases: [] as Array<{ id: string; feature: string; run: string }> };
+    let manifest = { version: 1, runtime: "mixed", cases: [] as Array<{ id: string; feature: string; run: string; anchors?: string[] }> };
     try {
       manifest = JSON.parse(await readFile(join(cloneDir, "tests", "manifest.json"), "utf8"));
       if (!Array.isArray(manifest.cases)) manifest.cases = [];
@@ -298,7 +306,7 @@ async function scaffoldAction(request: AgentRequest, cloneDir: string): Promise<
     }
     const caseId = `${id}-hello`;
     if (!manifest.cases.some((item) => item.id === caseId)) {
-      manifest.cases.push({ id: caseId, feature: id, run: `sh tests/cases/${caseId}.sh` });
+      manifest.cases.push({ id: caseId, feature: id, run: `sh tests/cases/${caseId}.sh`, anchors: featureAnchors(request.featureMarkdown) });
     }
     return {
       ok: true,

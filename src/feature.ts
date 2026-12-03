@@ -17,6 +17,7 @@ export interface FeatureDoc {
   title: string;
   revision: number;
   supersedes: string[];
+  rewrite?: "modify" | "off";
   path: string;
   ref: string;
   sha: string;
@@ -33,7 +34,7 @@ export function featureFileName(id: string, slug: string): string {
 
 export async function createFeature(
   repo: string,
-  input: { slug: string; title?: string; body?: string; supersedes?: string[] },
+  input: { slug: string; title?: string; body?: string; supersedes?: string[]; rewrite?: "modify" | "off" },
 ): Promise<FeatureDoc> {
   assertSlug(input.slug);
   const id = await nextFeatureId(repo);
@@ -48,6 +49,7 @@ export async function createFeature(
       title,
       supersedes,
       revision: 1,
+      ...(input.rewrite ? { rewrite: input.rewrite } : {}),
     },
     body,
   );
@@ -209,6 +211,7 @@ function readFeature(repo: string, id: string, sha: string, path: string, markdo
     title: String(parsed.fields.title ?? parsed.fields.slug ?? id),
     revision: Number.isFinite(revision) ? revision : 1,
     supersedes,
+    rewrite: parsed.fields.rewrite === "off" || parsed.fields.rewrite === "modify" ? parsed.fields.rewrite : undefined,
     path,
     ref: featureRef(id),
     sha,
@@ -254,4 +257,12 @@ function bodyWithoutFrontmatter(body: string | undefined, title: string): string
 
 export function agentPromptPath(config: Config, agent: (typeof AGENT_NAMES)[number]): string {
   return config.agents[agent].prompt;
+}
+
+export function rawFeaturePath(id: string, slug: string): string {
+  return `features/raw/${id}-${slug}.raw.md`;
+}
+
+export function rawRef(id: string): string {
+  return `refs/specstar/raw/${id}`;
 }

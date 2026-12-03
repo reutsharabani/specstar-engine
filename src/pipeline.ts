@@ -17,10 +17,14 @@ import {
 import { checkFeatureContract, overlayFrontmatter } from "./frontmatter.js";
 import {
   commitFileOnRef,
+  commitFeatureRevision,
   compareAnchors,
   createFeature,
+  featureAnchors,
   featureRef,
   loadFeature,
+  rawFeaturePath,
+  rawRef,
   type AnchorReport,
   type FeatureDoc,
 } from "./feature.js";
@@ -73,9 +77,36 @@ export interface SpecPrRecord {
   head: string;
   baseSha: string;
   headSha: string;
-  state: "open" | "merged";
+  state: "open" | "merged" | "rejected";
   summary: string;
   round: number;
+}
+
+export interface RejectedCase {
+  id: string;
+  line: string;
+  anchors: string[];
+}
+
+/** Why a run did not land. Shown as the red Rejected state on the pipeline stepper. */
+export interface Rejection {
+  kind: "sanity" | "ownership" | "verify";
+  step: "sanity" | "implement" | "test" | "verify";
+  summary: string;
+  failed?: RejectedCase[];
+  risk?: Risk;
+  paths?: string[];
+  agent?: string;
+  specPr?: number;
+  dismissed?: boolean;
+}
+
+export interface RewriteRecord {
+  mode: "modify" | "off";
+  rawRef?: string;
+  rawSha?: string;
+  rewritten: boolean;
+  note?: string;
 }
 
 export interface RunEvent {
@@ -115,7 +146,14 @@ export interface RunState {
   verifyRef?: string;
   mergeCommit?: string;
   error?: { code: string; message: string; paths?: string[] };
-  testRuns: Array<{ round: number; ok: boolean; output: string }>;
+  testRuns: Array<{
+    round: number;
+    ok: boolean;
+    output: string;
+    cases?: Array<{ id: string; feature: string; ok: boolean; anchors: string[]; line: string }>;
+  }>;
+  rejection?: Rejection;
+  rewrite?: RewriteRecord;
   events: RunEvent[];
   createdAt: string;
   updatedAt: string;
@@ -252,6 +290,7 @@ export async function approveRun(repo: string, runId: string | undefined, emit?:
       run.round += 1;
       run.stage = "need_sanity";
       run.anchorMismatch = null;
+      run.rejection = undefined;
       await saveRun(repo, run);
       return advance(repo, run, emit);
     }
@@ -332,6 +371,7 @@ async function advance(repo: string, run: RunState, emit?: Emit): Promise<RunSta
         if (opened && canAutoMerge(config, run, opened.risk)) {
           await mergeSpecPr(repo, run, opened, emit);
           run.autoMerges += 1;
+          run.rejection = undefined;
           run.round += 1;
           run.stage = "need_sanity";
           run.anchorMismatch = null;
@@ -360,8 +400,17 @@ async function doSanity(repo: string, run: RunState, emit?: Emit): Promise<boole
   emitEvent(run, "run.phase", { phase: "sanity", status: "started", round: run.round }, emit);
   const feature = await loadFeature(repo, run.featureId);
   run.revision = feature.revision;
-  const structural = checkFeatureContract(feature.markdown);
+  let structural = checkFeatureContract(feature.markdown);
   const agent = await runAgent(repo, run, "sanity", "sanity", emit);
+  const mode = effectiveRewrite(await loadConfig(repo), feature);
+  if (!run.rewrite) run.rewrite = { mode, rewritten: false };
+  if (mode === "modify" && agent.result.ok && agent.result.rewrittenSpec) {
+    const done = await applyRewrite(repo, run, feature, agent.result.rewrittenSpec, structural.ok, emit);
+    if (done) {
+      structural = { ok: true, reasons: [] };
+      run.revision = (await loadFeature(repo, run.featureId)).revision;
+    }
+  }
   if (!structural.ok || !agent.result.ok) {
     const reasons = [
       ...structural.reasons,
@@ -373,6 +422,7 @@ async function doSanity(repo: string, run: RunState, emit?: Emit): Promise<boole
       code: "sanity_failed",
       message: `sanity check failed for feature ${feature.id}: ${reasons.join("; ")}`,
     };
+    run.rejection = { kind: "sanity", step: "sanity", summary: reasons.join("; ").slice(0, 600) };
     emitEvent(run, "run.failed", run.error, emit);
     await saveRun(repo, run);
     return false;
@@ -380,6 +430,89 @@ async function doSanity(repo: string, run: RunState, emit?: Emit): Promise<boole
   emitEvent(run, "run.phase", { phase: "sanity", status: "passed", round: run.round }, emit);
   await saveRun(repo, run);
   return true;
+}
+
+export function effectiveRewrite(config: Config, feature: FeatureDoc): "modify" | "off" {
+  return feature.rewrite ?? config.specRewrite;
+}
+
+/**
+ * The sanity step is the only writer of features/. It keeps the raw text as a reference ref
+ * (never on main, so agents never see it) and moves the feature ref to the rewritten spec.
+ */
+async function applyRewrite(
+  repo: string,
+  run: RunState,
+  feature: FeatureDoc,
+  proposed: string,
+  rawWasValid: boolean,
+  emit?: Emit,
+): Promise<boolean> {
+  const skip = async (note: string): Promise<boolean> => {
+    run.rewrite = { mode: "modify", rewritten: false, note };
+    emitEvent(run, "spec.rewrite_skipped", { note }, emit);
+    return false;
+  };
+  const existing = (await git(repo, ["rev-parse", "--verify", rawRef(feature.id)], { allowFail: true })).stdout.trim();
+  if (existing) return skip("already rewritten");
+  const candidate = overlayFrontmatter(proposed, {
+    id: feature.id,
+    slug: feature.slug,
+    revision: feature.revision,
+    supersedes: feature.supersedes,
+    ...(feature.rewrite ? { rewrite: feature.rewrite } : {}),
+  });
+  const check = checkFeatureContract(candidate);
+  if (!check.ok) return skip(`rewrite is not a valid feature: ${check.reasons.join("; ")}`);
+  const before = new Set(featureAnchors(feature.markdown));
+  const after = new Set(featureAnchors(candidate));
+  if (before.size > 0 && ([...before].some((a) => !after.has(a)) || [...after].some((a) => !before.has(a)))) {
+    return skip("rewrite changed the anchors");
+  }
+  void rawWasValid;
+  const rawSha = await commitFileOnRef(
+    repo,
+    rawRef(feature.id),
+    null,
+    rawFeaturePath(feature.id, feature.slug),
+    feature.markdown,
+    `specstar: keep raw spec ${feature.id}\n\nFeature: ${feature.id}\nSpec-Rewrite: raw\n`,
+  );
+  await commitFeatureRevision(
+    repo,
+    feature,
+    candidate,
+    `specstar: rewrite spec ${feature.id} into Specstar structure\n\nFeature: ${feature.id}\nSpec-Rewrite: modify\nSpec-Raw: ${rawSha}\n`,
+  );
+  run.rewrite = { mode: "modify", rawRef: rawRef(feature.id), rawSha, rewritten: true };
+  emitEvent(run, "spec.rewritten", { rawSha, rawRef: rawRef(feature.id) }, emit);
+  return true;
+}
+
+export async function dismissSpecPr(repo: string, selector: { runId?: string; featureId?: string }, emit?: Emit): Promise<RunState> {
+  const runs = await listRuns(repo);
+  const hinted = selector.runId
+    ? runs.find((item) => item.id === selector.runId)
+    : runs.find((item) => item.featureId === selector.featureId && item.stage === "need_spec_merge");
+  if (!hinted) throw new SpecstarError("no run is waiting on a spec PR", "spec_pr_missing");
+  const pending = inflight.get(hinted.id);
+  if (pending) await pending;
+  return withLock(repo, async () => {
+    const run = await readRun(repo, hinted.id);
+    const open = [...run.specPrs].reverse().find((item) => item.state === "open");
+    if (run.stage !== "need_spec_merge" || !open) {
+      throw new SpecstarError("no open spec PR to dismiss", "spec_pr_missing");
+    }
+    open.state = "rejected";
+    await writeJson(specPrPath(repo, open.featureId, open.n), open);
+    run.status = "failed";
+    run.stage = "failed";
+    run.error = { code: "spec_pr_rejected", message: `spec PR ${open.featureId}/${open.n} was dismissed; the feature did not land` };
+    if (run.rejection) run.rejection.dismissed = true;
+    emitEvent(run, "spec-pr.rejected", { ...open }, emit);
+    await saveRun(repo, run);
+    return run;
+  });
 }
 
 async function doPlan(repo: string, run: RunState, emit?: Emit): Promise<void> {
@@ -450,6 +583,13 @@ async function acceptAgentCommit(
   }
   if (violations.length > 0) {
     const error = ownershipError(agent, violations);
+    run.rejection = {
+      kind: "ownership",
+      step: agent === "implementor" ? "implement" : "test",
+      agent,
+      paths: violations.map((item) => item.path),
+      summary: error.message.slice(0, 400),
+    };
     return failRun(repo, run, {
       code: error.code,
       message: error.message,
@@ -516,7 +656,18 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
       )
     : testMerged;
   const suite = await runBlackboxSuite(dest, config.testTimeoutMs);
-  run.testRuns.push({ round: run.round, ok: suite.ok, output: suite.output.slice(0, 8000) });
+  run.testRuns.push({
+    round: run.round,
+    ok: suite.ok,
+    output: suite.output.slice(0, 8000),
+    cases: suite.cases.map((item) => ({
+      id: item.id,
+      feature: item.feature,
+      ok: item.ok,
+      anchors: item.anchors,
+      line: item.ok ? "" : oneLine(item.output),
+    })),
+  });
   const cloneRecord = await rememberClone(run, {
     agent: "verifier",
     phase: "verify",
@@ -571,7 +722,28 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
     verdict.specSuggestion ??
     `${feature.markdown.trim()}\n\n## Verifier notes\n\n${suite.output.slice(0, 2000)}\n`;
   await openSpecPr(repo, run, feature, risk, suggestion, verdict.summary || suite.output.slice(0, 500), emit);
+  const failed = suite.cases.filter((item) => !item.ok);
+  run.rejection = {
+    kind: "verify",
+    step: "verify",
+    summary: (verdict.summary || (failed.length ? "" : suite.output)).slice(0, 400),
+    risk,
+    specPr: run.specPrs[run.specPrs.length - 1]?.n,
+    failed: failed.map((item) => ({ id: item.id, line: oneLine(item.output), anchors: item.anchors })),
+  };
+  await saveRun(repo, run);
   return false;
+}
+
+/** One readable line from a failing case: expected vs got when the output shows both. */
+export function oneLine(output: string): string {
+  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return "no output";
+  const pick = (re: RegExp) => lines.find((line) => re.test(line));
+  const want = pick(/expected/i);
+  const got = pick(/\b(got|actual|received|but was)\b/i);
+  const text = want && got && want !== got ? `${want} · ${got}` : (want ?? pick(/error|fail|not ok|mismatch/i) ?? lines[lines.length - 1]);
+  return text.length > 160 ? `${text.slice(0, 159)}…` : text;
 }
 
 async function land(
@@ -603,6 +775,7 @@ async function land(
     `Specstar-Run: ${run.id}`,
     `Implementor-Model: ${run.models.implementor}`,
     `Tester-Model: ${run.models.tester}`,
+    `Spec-Rewrite: ${run.rewrite?.rewritten ? "modify" : "off"}`,
     `Verifier-Result: pass`,
     "",
   ].join("\n");
@@ -764,6 +937,7 @@ async function runPreparedAgent(
     featureMarkdown: feature.markdown,
     round: run.round,
     testOutput: suite?.output,
+    rewrite: agent === "sanity" ? effectiveRewrite(config, feature) : undefined,
   };
   const taskDir = join(sandbox.cloneDir, ".specstar", "task");
   await mkdir(taskDir, { recursive: true });

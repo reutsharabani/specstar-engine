@@ -5,6 +5,7 @@ import { checkFeatureContract, parseFrontmatter, serializeFeature, type Contract
 import { featureRef, loadFeature } from "./feature.js";
 import { git, headSha, listRefs, promptsCommit } from "./git.js";
 import { listRuns, type RunState, type SpecPrRecord } from "./pipeline.js";
+import { pipelineSteps, type Step } from "./steps.js";
 import { describeSandbox, dockerAvailable, unsafeLocalRequested } from "./sandbox.js";
 
 export interface Trailers {
@@ -15,6 +16,7 @@ export interface Trailers {
   implementorModel?: string;
   testerModel?: string;
   verifierResult?: string;
+  specRewrite?: string;
 }
 
 export interface ProvenanceCommit {
@@ -31,6 +33,7 @@ export interface FeatureView {
   path: string;
   revision: number;
   supersedes: string[];
+  rewrite?: "modify" | "off";
   status: "landed" | "on-main" | "in-progress" | "waiting" | "failed";
   markdown: string;
   ref: string;
@@ -58,6 +61,7 @@ export interface StudioSnapshot {
     port: number;
     sandbox: Config["sandbox"];
     autoApprovePlans: boolean;
+    specRewrite: Config["specRewrite"];
     autoMergeMaxRisk: Config["autoMergeMaxRisk"];
     maxAutoRounds: number;
     agents: Config["agents"];
@@ -73,7 +77,7 @@ export interface StudioSnapshot {
     boundaries: Array<{ path: string; owner: string; rule: string }>;
   };
   features: FeatureView[];
-  runs: RunState[];
+  runs: Array<RunState & { steps: Step[] }>;
   specPrs: SpecPrRecord[];
   commits: ProvenanceCommit[];
   promptHistory: Record<AgentName, PromptCommit[]>;
@@ -105,6 +109,7 @@ export async function loadStudio(repo: string): Promise<StudioSnapshot> {
       port: config.port,
       sandbox: config.sandbox,
       autoApprovePlans: config.autoApprovePlans,
+      specRewrite: config.specRewrite,
       autoMergeMaxRisk: config.autoMergeMaxRisk,
       maxAutoRounds: config.maxAutoRounds,
       agents: config.agents,
@@ -133,7 +138,7 @@ export async function loadStudio(repo: string): Promise<StudioSnapshot> {
       ],
     },
     features,
-    runs,
+    runs: runs.map((run) => ({ ...run, steps: pipelineSteps(run) })),
     specPrs,
     commits,
     promptHistory,
@@ -254,6 +259,7 @@ function featureFromMarkdown(
     path,
     revision: Number.isFinite(revision) ? revision : 1,
     supersedes,
+    rewrite: parsed.fields.rewrite === "off" || parsed.fields.rewrite === "modify" ? parsed.fields.rewrite : undefined,
     status,
     markdown,
     ref: featureRef(id),
@@ -298,6 +304,7 @@ export function parseTrailers(message: string): Trailers {
     implementorModel: grab("Implementor-Model"),
     testerModel: grab("Tester-Model"),
     verifierResult: grab("Verifier-Result"),
+    specRewrite: grab("Spec-Rewrite"),
   };
 }
 
@@ -372,4 +379,23 @@ async function readPromptHistory(repo: string, commits: ProvenanceCommit[]): Pro
 function clip(text: string): string {
   if (text.length <= 80_000) return text;
   return `${text.slice(0, 80_000)}\n… diff truncated …\n`;
+}
+
+export interface RewriteView {
+  rewritten: boolean;
+  raw: string;
+  current: string;
+  diff: string;
+}
+
+/** Raw text the author wrote vs the spec the agents use. Reference only; agents never see the raw side. */
+export async function rewriteView(repo: string, id: string): Promise<RewriteView> {
+  const ref = `refs/specstar/raw/${id}`;
+  const sha = (await git(repo, ["rev-parse", "--verify", ref], { allowFail: true })).stdout.trim();
+  const doc = await loadFeature(repo, id);
+  if (!sha) return { rewritten: false, raw: doc.markdown, current: doc.markdown, diff: "" };
+  const rawPath = `features/raw/${id}-${doc.slug}.raw.md`;
+  const raw = (await git(repo, ["show", `${ref}:${rawPath}`], { allowFail: true })).stdout;
+  const diff = await git(repo, ["diff", "--no-color", "--unified=2", `${ref}:${rawPath}`, `${doc.ref}:${doc.path}`], { allowFail: true });
+  return { rewritten: true, raw, current: doc.markdown, diff: clip(diff.stdout.split("\n").slice(4).join("\n")) };
 }

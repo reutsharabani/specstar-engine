@@ -7,6 +7,7 @@ import { checkOllama, ollamaTag } from "./ollama.js";
 import { renderLog, renderOnce, renderStatus, runInteractive } from "./dashboard.js";
 import { serve } from "./daemon.js";
 import { featureRef } from "./feature.js";
+import { extraCommand } from "./cli-extra.js";
 import {
   approveRun,
   createFeature,
@@ -41,6 +42,8 @@ interface Flags {
   sample: boolean;
   unsafeLocal: boolean;
   preset?: string;
+  rewrite?: "modify" | "off";
+  run?: boolean;
 }
 
 async function main(): Promise<void> {
@@ -59,6 +62,7 @@ async function main(): Promise<void> {
       process.stdout.write(`${pkg().version}\n`);
       return;
     }
+    if (await extraCommand(command, args, repo, flags, (value, human) => emit(flags as Flags, value, human))) return;
     if (command === "about") {
       await printAbout(repo);
       return;
@@ -129,6 +133,7 @@ async function main(): Promise<void> {
         title: flags.title,
         body,
         supersedes: flags.supersedes,
+        rewrite: flags.rewrite,
       });
       if (!flags.start) {
         emit(flags, { feature }, `created ${feature.path} on ${feature.ref}`);
@@ -241,7 +246,13 @@ function formatRun(run: RunState): string {
     `  ${mismatch}`,
   ];
   if (run.mergeCommit) lines.push(`  Merge: ${run.mergeCommit}`);
-  if (run.error) lines.push(`  Error: ${run.error.code}: ${run.error.message}`);
+  if (run.rejection) {
+    const r = run.rejection;
+    lines.push(`  ✗ Rejected at ${r.step}${r.risk ? ` · risk ${r.risk}` : ""}${r.dismissed ? " · dismissed" : ""}`);
+    for (const item of r.failed ?? []) lines.push(`    ✗ ${item.id}: ${item.line}`);
+    if (r.paths?.length) lines.push(`    ✗ forbidden: ${r.paths.join(" ")}`);
+    if (!r.failed?.length && !r.paths?.length) lines.push(`    ✗ ${r.summary}`);
+  } else if (run.error) lines.push(`  Error: ${run.error.code}: ${run.error.message}`);
   const open = run.specPrs.filter((item) => item.state === "open");
   for (const pr of run.specPrs) {
     lines.push(`  Spec PR ${pr.head} -> ${pr.target} risk ${pr.risk} (${pr.state})`);
@@ -325,6 +336,12 @@ function parseFlags(argv: string[]): Flags {
     else if (token === "--once") flags.once = true;
     else if (token === "--no-sample") flags.sample = false;
     else if (token === "--unsafe-local") flags.unsafeLocal = true;
+    else if (token === "--run") flags.run = true;
+    else if (token === "--rewrite") {
+      const value = argv[++i];
+      if (value !== "off" && value !== "modify") throw new SpecstarError("--rewrite takes off or modify", "usage");
+      flags.rewrite = value;
+    }
     else if (token === "--repo") flags.repo = argv[++i] ?? flags.repo;
     else if (token === "--port") flags.port = Number(argv[++i]);
     else if (token === "--title") flags.title = argv[++i];
@@ -358,12 +375,15 @@ Usage:
   specstar doctor                  # Docker, Ollama reachable, model pulled
   specstar start [--port 4310] [--repo dir]
   specstar serve [--port 4310] [--repo dir] [--unsafe-local]
-  specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start] [--unsafe-local]
+  specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--rewrite off|modify] [--no-start] [--unsafe-local]
   specstar status [run-id] [--json]
   specstar log [--json]
   specstar ui [--once]
   specstar dashboard [--once]
   specstar approve [run-id] [--unsafe-local]
+  specstar spec-pr reject|merge <feature-id>
+  specstar behaviours [--run] [--json]
+  specstar spec diff <feature-id>
   specstar agent set <agent> --model <model> [--runner scripted|claude|codex|opencode]
   specstar agent prompt <agent> [--text text | --file path]
   specstar sandbox doctor [--json]

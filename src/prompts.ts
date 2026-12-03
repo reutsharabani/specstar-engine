@@ -32,6 +32,13 @@ Accept the feature only when all of the following are true:
 
 Reject unclear work. In the summary, name the missing sentence. Set \`ok\` to false. Do not invent a product design to paper over a gap.
 
+## Spec rewrite
+
+The prompt header carries \`Spec-Rewrite: modify\` or \`Spec-Rewrite: off\`.
+
+- \`off\`: judge the spec as written. Do not include \`rewrittenSpec\`.
+- \`modify\`: when the spec is acceptable, also return \`rewrittenSpec\`: the same feature in Specstar's structure, as a complete markdown file with frontmatter. Sections, in order: \`# Title\`, \`## Intent\` (one or two lines), \`## Success criteria\`, \`## Observable runtime contract\`, \`## Anchors\`. Keep every behaviour, command, and anchor from the original. Do not add behaviour, do not drop any, do not change meaning. If the original is already in that shape, omit \`rewrittenSpec\`. The original is kept as a reference only; the implementor and tester will see only your rewrite.
+
 ${SHARED_PROTOCOL}
 `,
 
@@ -71,7 +78,7 @@ You may modify only \`tests/\`. A commit that touches the application tree, \`fe
 
 The suite is the historical blackbox record plus this feature's new cases. Keep it self-contained:
 
-- \`tests/manifest.json\` lists every case. Each case has \`id\`, \`feature\`, and \`run\`.
+- \`tests/manifest.json\` lists every case. Each case has \`id\`, \`feature\`, \`run\`, and \`anchors\`: the exact lines from the feature's \`## Anchors\` that the case checks. Specstar shows that mapping as the behaviours view, so list only anchors the case really asserts.
 - \`runtime\` may be \`node\`, \`python\`, \`shell\`, or \`mixed\`.
 - Each test file declares its owner on a line \`@feature: NNNN\`.
 - New cases use the current feature id.
