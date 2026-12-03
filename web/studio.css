@@ -210,3 +210,4 @@ textarea { min-height: 84px; resize: vertical; font-family: var(--mono); font-si
   .reject footer .btn { flex: 1; justify-content: center; }
   .reject footer .btn.primary { flex-basis: 100%; }
 }
+.checks { display: flex; flex-wrap: wrap; gap: 6px; }
