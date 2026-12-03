@@ -40,8 +40,6 @@ const STEP_LABEL = { sanity: "Sanity", plan: "Plan", implement: "Build", test: "
 const TONE = { done: "pass", pass: "pass", fail: "fail", active: "run", wait: "warn", todo: "idle", unrun: "warn", untested: "idle", landed: "pass", "on-main": "pass", waiting: "warn", "in-progress": "run", failed: "fail", merged: "pass", open: "warn", rejected: "fail", low: "pass", medium: "warn", high: "fail" };
 const STATUS_ICON = { landed: "done", "on-main": "done", waiting: "wait", "in-progress": "active", failed: "fail", merged: "done", open: "wait", rejected: "fail" };
 
-document.getElementById("nav").innerHTML = VIEWS.map(([key, title, icon], index) =>
-  `<button data-view="${key}" aria-label="${title}" title="${title} (${index + 1})"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg><span>${title}</span><i class="dot" hidden></i></button>`).join("");
 document.getElementById("nav").addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (button) show(button.dataset.view);
