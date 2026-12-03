@@ -27,6 +27,7 @@ Four agents share the spec and nothing else. Each gets a plain export of one com
 | Docker | Agents run in `sandbox/Dockerfile` (built on first run). No daemon → Specstar stops. `--unsafe-local` is the dev/CI escape hatch and warns. |
 | OpenCode on `PATH` | Default runner. Missing → the `scripted` fallback runs. Claude Code and Codex work too. |
 | [Ollama](https://ollama.com) + `ollama pull qwen3:8b` | Default model, local, no key. ~5 GB download, 16 GB RAM; a GPU makes it usable. Not reachable or not pulled → loud notice, `scripted` fallback. Put it on a GPU builder via `[remote]` below. |
+| `SPECSTAR_AGENT_TIMEOUT_MS` | Per-agent run limit, default 300000. Raise it for slow free models. |
 | Ollama context | Agents send long prompts: start it with `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`. |
 
 ## Quick start

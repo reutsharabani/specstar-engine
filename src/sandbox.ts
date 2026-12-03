@@ -53,6 +53,12 @@ export interface Sandbox {
   applyScripted(action: ScriptedPayload): Promise<ExecResult>;
 }
 
+/** Per-agent run limit. Override with SPECSTAR_AGENT_TIMEOUT_MS (slow free models). */
+export function agentTimeoutMs(): number {
+  const value = Number(process.env.SPECSTAR_AGENT_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 10000 ? value : 300000;
+}
+
 export async function dockerAvailable(): Promise<boolean> {
   const result = await exec("docker", ["info"], { timeoutMs: 8000 });
   return result.code === 0;
@@ -292,7 +298,7 @@ export async function createSandbox(input: {
           },
         });
         lastCommand = argv;
-        return await exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+        return await exec(argv[0], argv.slice(1), { timeoutMs: agentTimeoutMs() });
       } finally {
         await socket.close();
       }
@@ -311,7 +317,7 @@ export async function createSandbox(input: {
           env,
         });
         lastCommand = argv;
-        return await exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+        return await exec(argv[0], argv.slice(1), { timeoutMs: agentTimeoutMs() });
       } finally {
         await proxy.close();
       }
@@ -325,7 +331,7 @@ export async function createSandbox(input: {
       env,
     });
     lastCommand = argv;
-    return exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+    return exec(argv[0], argv.slice(1), { timeoutMs: agentTimeoutMs() });
   }
 
   // Outside Docker (unsafe-local or an SSH builder) Ollama is reached directly at ollama_url.
