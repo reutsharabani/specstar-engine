@@ -225,7 +225,7 @@ async function readFeatures(repo: string, commits: ProvenanceCommit[], runs: Run
     try {
       const doc = await loadFeature(repo, id);
       const view = featureFromMarkdown(id, doc.path, doc.markdown, landedByFeature.get(id) ?? null, runs);
-      view.status = view.landed ? "landed" : "in-progress";
+      if (view.status === "on-main") view.status = view.landed ? "landed" : "in-progress";
       byId.set(id, view);
     } catch {
       // dangling ref
@@ -252,6 +252,7 @@ function featureFromMarkdown(
   if (run?.status === "waiting") status = "waiting";
   else if (run?.status === "failed" && !landed) status = "failed";
   else if (run?.status === "running") status = "waiting";
+  if (run?.rejection && !landed && (run.stage === "need_spec_merge" || run.stage === "failed")) status = "failed";
   return {
     id,
     slug,

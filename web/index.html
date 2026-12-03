@@ -9,30 +9,19 @@
 <body>
   <div class="shell">
     <aside class="rail">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <p class="brand-name">Specstar</p>
-      </div>
-      <nav class="nav" id="nav" aria-label="Studio">
-        <button data-view="pipeline" class="active">Pipeline</button>
-        <button data-view="features">Features</button>
-        <button data-view="compose">Composer</button>
-        <button data-view="approvals">Approvals</button>
-        <button data-view="agents">Agents</button>
-        <button data-view="sandbox">Sandbox</button>
-      </nav>
-      <div class="rail-foot">
-        <span class="led pass" id="pulse"></span>
-        <span id="rail-meta">Live</span>
-      </div>
+      <div class="brand" title="Specstar"><span class="brand-mark" aria-hidden="true"></span></div>
+      <nav class="nav" id="nav" aria-label="Studio"></nav>
+      <div class="rail-foot"><span class="led pass" id="pulse" role="img" aria-label="Live"></span></div>
     </aside>
     <div class="stage">
       <header class="topbar" id="topbar"></header>
-      <main id="view" class="view"></main>
+      <main id="view" class="view" tabindex="-1"></main>
+      <footer class="keys" aria-hidden="true"><kbd>1</kbd>–<kbd>6</kbd> views <kbd>N</kbd> new <kbd>A</kbd> approve <kbd>Esc</kbd> close</footer>
     </div>
   </div>
   <div id="drawer" class="drawer" hidden></div>
   <div id="modal" class="modal" hidden></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <script src="/studio.js"></script>
 </body>
 </html>
