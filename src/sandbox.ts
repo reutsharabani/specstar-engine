@@ -3,6 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startEgressProxy } from "./egress.js";
 import { buildCliInvocation } from "./runners.js";
+import {
+  mergeOllamaConfig,
+  OLLAMA_RELAY_PORT,
+  OLLAMA_SOCKET_DIR,
+  ollamaTag,
+  startOllamaSocket,
+  wrapWithRelay,
+} from "./ollama.js";
 import { exec, freePort, packageRoot, SpecstarError, type ExecResult } from "./util.js";
 
 export const UNSAFE_LOCAL_WARNING =
@@ -59,6 +67,8 @@ export function dockerRunArgs(input: {
   proxy?: string;
   egressHosts?: string[];
   env?: Record<string, string>;
+  /** Extra host:container mounts, e.g. the Ollama unix socket directory. */
+  mounts?: string[];
 }): string[] {
   const network = input.network ?? "none";
   const args = ["docker", "run", "--rm", "--network", network === "none" ? "none" : "bridge"];
@@ -76,6 +86,7 @@ export function dockerRunArgs(input: {
   for (const [key, value] of Object.entries(input.env ?? {})) {
     args.push("-e", `${key}=${value}`);
   }
+  for (const mount of input.mounts ?? []) args.push("-v", mount);
   args.push(
     "-e",
     `SPECSTAR_SANDBOX_PORT=${input.port}`,
@@ -98,6 +109,7 @@ export async function describeSandbox(): Promise<{
   fallback: null;
   commands: { scripted: string[]; claude: string[]; codex: string[]; opencode: string[] };
   egress: { scripted: string[] };
+  ollama: { opencode: string[] };
 }> {
   const available = await dockerAvailable();
   const dockerfile = join(packageRoot(), "sandbox", "Dockerfile");
@@ -120,6 +132,14 @@ export async function describeSandbox(): Promise<{
       claude: dockerRunArgs({ ...example, command: [claude.command, ...claude.args] }),
       codex: dockerRunArgs({ ...example, command: [codex.command, ...codex.args] }),
       opencode: dockerRunArgs({ ...example, env: opencode.env, command: [opencode.command, ...opencode.args] }),
+    },
+    ollama: {
+      opencode: dockerRunArgs({
+        ...example,
+        env: opencode.env,
+        mounts: [`/tmp/specstar-ollama-XXXX:${OLLAMA_SOCKET_DIR}`],
+        command: wrapWithRelay([opencode.command, ...opencode.args]),
+      }),
     },
     egress: {
       scripted: dockerRunArgs({
@@ -230,13 +250,15 @@ export async function createSandbox(input: {
   dockerAvailable: boolean;
   fallbackReason?: string;
   image?: string;
-  network?: "none" | "egress";
+  network?: "none" | "egress" | "ollama";
   egressHosts?: string[];
+  ollamaUrl?: string;
   remote?: { host: string; user: string; identity: string };
 }): Promise<Sandbox> {
   const image = input.image ?? "specstar-sandbox:m1";
   const network = input.network ?? "none";
   const egressHosts = input.egressHosts ?? [];
+  const ollamaUrl = input.ollamaUrl ?? "http://127.0.0.1:11434";
   let lastCommand: string[] = [];
   const envFor = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
     ...base,
@@ -252,6 +274,29 @@ export async function createSandbox(input: {
       );
     }
     await ensureDockerImage(image);
+    const tag = modelTag(command);
+    if (network === "ollama" && tag) {
+      // Container stays on --network none. It sees one unix socket that reaches ollama_url, nothing else.
+      const socket = await startOllamaSocket(ollamaUrl);
+      try {
+        const argv = dockerRunArgs({
+          image,
+          cloneDir: input.cloneDir,
+          port: input.port,
+          command: wrapWithRelay(command),
+          network: "none",
+          mounts: [`${socket.dir}:${OLLAMA_SOCKET_DIR}`],
+          env: {
+            ...env,
+            OPENCODE_CONFIG_CONTENT: mergeOllamaConfig(env?.OPENCODE_CONFIG_CONTENT, `http://127.0.0.1:${OLLAMA_RELAY_PORT}/v1`, tag),
+          },
+        });
+        lastCommand = argv;
+        return await exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
+      } finally {
+        await socket.close();
+      }
+    }
     if (network === "egress") {
       const proxy = await startEgressProxy(egressHosts);
       try {
@@ -283,6 +328,16 @@ export async function createSandbox(input: {
     return exec(argv[0], argv.slice(1), { timeoutMs: 300000 });
   }
 
+  // Outside Docker (unsafe-local or an SSH builder) Ollama is reached directly at ollama_url.
+  const directEnv = (command: string[], env?: Record<string, string>): Record<string, string> | undefined => {
+    const tag = network === "ollama" ? modelTag(command) : undefined;
+    if (!tag) return env;
+    return {
+      ...env,
+      OPENCODE_CONFIG_CONTENT: mergeOllamaConfig(env?.OPENCODE_CONFIG_CONTENT, `${ollamaUrl.replace(/\/$/, "")}/v1`, tag),
+    };
+  };
+
   return {
     mode: input.mode,
     port: input.port,
@@ -292,7 +347,8 @@ export async function createSandbox(input: {
     get lastCommand() {
       return lastCommand;
     },
-    async exec(command: string, args: string[], env?: Record<string, string>): Promise<ExecResult> {
+    async exec(command: string, args: string[], envIn?: Record<string, string>): Promise<ExecResult> {
+      const env = input.mode === "docker" ? envIn : directEnv([command, ...args], envIn);
       if (input.remote?.host && input.mode !== "docker") {
         const target = input.remote.user ? `${input.remote.user}@${input.remote.host}` : input.remote.host;
         const envPrefix = Object.entries(env ?? {}).map(([key, value]) => `${key}=${shellQuote(value)} `).join("");
@@ -327,4 +383,9 @@ export async function createSandbox(input: {
       });
     },
   };
+}
+
+function modelTag(command: string[]): string | undefined {
+  const at = command.indexOf("--model");
+  return at >= 0 ? ollamaTag(command[at + 1] ?? "") : undefined;
 }

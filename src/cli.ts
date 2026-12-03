@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { isAgentName, loadConfig, type RunnerKind } from "./config.js";
+import { defaultConfig, isAgentName, loadConfig, PRESETS, type Config, type Preset, type RunnerKind } from "./config.js";
+import { checkOllama, ollamaTag } from "./ollama.js";
 import { renderLog, renderOnce, renderStatus, runInteractive } from "./dashboard.js";
 import { serve } from "./daemon.js";
 import { featureRef } from "./feature.js";
@@ -19,7 +20,7 @@ import {
   type RunState,
 } from "./pipeline.js";
 import { buildCliInvocation } from "./runners.js";
-import { describeSandbox, probeSandbox, readDockerfile } from "./sandbox.js";
+import { describeSandbox, dockerAvailable, probeSandbox, readDockerfile } from "./sandbox.js";
 import { packageRoot, SpecstarError } from "./util.js";
 
 interface Flags {
@@ -39,6 +40,7 @@ interface Flags {
   once: boolean;
   sample: boolean;
   unsafeLocal: boolean;
+  preset?: string;
 }
 
 async function main(): Promise<void> {
@@ -62,8 +64,10 @@ async function main(): Promise<void> {
       return;
     }
     if (command === "init") {
-      const result = await initRepo(repo, { force: flags.force, sample: flags.sample });
-      emit(flags, result, result.created ? `initialized ${repo} at ${result.commit}` : `already initialized (${result.commit})`);
+      const preset = parsePreset(flags.preset);
+      const result = await initRepo(repo, { force: flags.force, sample: flags.sample, preset });
+      emit(flags, result, result.created ? `initialized ${repo} at ${result.commit} (preset ${preset})` : `already initialized (${result.commit})`);
+      if (result.created && !flags.json) await printPreflight(repo);
       return;
     }
     if (command === "serve") {
@@ -71,7 +75,7 @@ async function main(): Promise<void> {
       return;
     }
     if (command === "start") {
-      const init = await initRepo(repo, { sample: flags.sample });
+      const init = await initRepo(repo, { sample: flags.sample, preset: parsePreset(flags.preset) });
       if (init.created) process.stderr.write(`initialized ${repo}\n`);
       await runServe(repo, flags.port);
       return;
@@ -158,6 +162,11 @@ async function main(): Promise<void> {
       emit(flags, { agent: name, ...result }, `committed ${name} prompt ${result.commit}`);
       return;
     }
+    if (command === "doctor") {
+      const ok = await printPreflight(repo, true);
+      if (!ok) process.exitCode = 1;
+      return;
+    }
     if (command === "sandbox" && args[0] === "doctor") {
       const report = await describeSandbox();
       const dockerfile = await readDockerfile();
@@ -242,6 +251,46 @@ function formatRun(run: RunState): string {
   return lines.join("\n");
 }
 
+function parsePreset(value: string | undefined): Preset {
+  if (value === undefined) return "ollama";
+  if (!PRESETS.has(value as Preset)) throw new SpecstarError(`unknown preset '${value}' (ollama | cloud-free)`, "usage");
+  return value as Preset;
+}
+
+/** One line per check; never throws. Returns false when a model will not be used. */
+async function printPreflight(repo: string, verbose = false): Promise<boolean> {
+  let config: Config;
+  try {
+    config = await loadConfig(repo);
+  } catch {
+    config = defaultConfig();
+  }
+  let ok = true;
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  if (verbose) out(`Docker: ${(await dockerAvailable()) ? "ok" : "MISSING (agents will not run; --unsafe-local is dev/CI only)"}`);
+  const tags = new Set(Object.values(config.agents).map((a) => ollamaTag(a.model)).filter(Boolean) as string[]);
+  const remote = config.remote.transport === "ssh" && config.remote.host;
+  if (tags.size === 0) {
+    if (verbose) out(`Models: ${[...new Set(Object.values(config.agents).map((a) => a.model))].join(", ")} (no Ollama needed)`);
+    return ok;
+  }
+  if (remote) {
+    out(`Ollama: checked on ${config.remote.host} at run time (${config.ollamaUrl} there)`);
+    return ok;
+  }
+  for (const tag of tags) {
+    const check = await checkOllama(config.ollamaUrl, tag);
+    if (check.state === "ok") out(`Ollama: ok, ${tag} ready`);
+    else {
+      ok = false;
+      out(`!! Ollama: ${check.message}.`);
+      out(`!! Specstar will use the scripted runner (no real model) until you: ${check.fix}`);
+      out("   Or use the cloud model: specstar init --force --preset cloud-free");
+    }
+  }
+  return ok;
+}
+
 function formatDoctor(
   report: Awaited<ReturnType<typeof describeSandbox>>,
   dockerfile: string,
@@ -281,6 +330,7 @@ function parseFlags(argv: string[]): Flags {
     else if (token === "--title") flags.title = argv[++i];
     else if (token === "--body-file") flags.bodyFile = argv[++i];
     else if (token === "--supersedes") flags.supersedes = (argv[++i] ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+    else if (token === "--preset") flags.preset = argv[++i];
     else if (token === "--model") flags.model = argv[++i];
     else if (token === "--runner") flags.runner = argv[++i];
     else if (token === "--text") flags.text = argv[++i];
@@ -304,7 +354,8 @@ function helpText(): string {
   return `Specstar — blind spec-driven development (milestone 1)
 
 Usage:
-  specstar init [--repo dir] [--no-sample]
+  specstar init [--repo dir] [--no-sample] [--preset ollama|cloud-free]
+  specstar doctor                  # Docker, Ollama reachable, model pulled
   specstar start [--port 4310] [--repo dir]
   specstar serve [--port 4310] [--repo dir] [--unsafe-local]
   specstar feature new <slug> [--title text] [--body-file path] [--supersedes 0001,0002] [--no-start] [--unsafe-local]

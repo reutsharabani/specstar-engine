@@ -2,7 +2,7 @@
 
 <a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo: a task app built from three specs by a live free model in Docker." width="720"></a>
 
-**Demo** · [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) · 2:59 · a small task app in three specs: core module → saved CLI → tags and filters. Live `opencode/big-pickle` in Docker, egress only to `opencode.ai`, plans approved in the studio. Model work at 46×, free-tier rate-limit waits (43 retries) at 160×; the clock is real time (~56 min). All 19 blackbox cases pass at the end.
+**Demo** · [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) · 2:59 · a small task app in three specs: core module → saved CLI → tags and filters. Recorded before the local default: live `opencode/big-pickle` (free cloud, `--preset cloud-free`) in Docker, egress only to `opencode.ai`, plans approved in the studio. Model work at 46×, free-tier rate-limit waits (43 retries) at 160×; the clock is real time (~56 min). All 19 blackbox cases pass at the end.
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,9 @@ Four agents share the spec and nothing else. Each gets a plain export of one com
 | --- | --- |
 | Node.js 22+ and Git | Specstar itself. Agents get no git. |
 | Docker | Agents run in `sandbox/Dockerfile` (built on first run). No daemon → Specstar stops. `--unsafe-local` is the dev/CI escape hatch and warns. |
-| OpenCode on `PATH` (optional) | Default runner, free `opencode/big-pickle`, no key. Missing → the `scripted` fallback runs. Claude Code and Codex work too. |
+| OpenCode on `PATH` | Default runner. Missing → the `scripted` fallback runs. Claude Code and Codex work too. |
+| [Ollama](https://ollama.com) + `ollama pull qwen3:8b` | Default model, local, no key. ~5 GB download, 16 GB RAM; a GPU makes it usable. Not reachable or not pulled → loud notice, `scripted` fallback. Put it on a GPU builder via `[remote]` below. |
+| Ollama context | Agents send long prompts: start it with `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`. |
 
 ## Quick start
 
@@ -29,9 +31,7 @@ Four agents share the spec and nothing else. Each gets a plain export of one com
 npm install && npm run build && npm link   # puts `specstar` on PATH
 cd my-project && git init
 specstar init                      # --no-sample skips features/0001-hello-specstar.md
-# live models need egress to their provider:
-sed -i 's/^network = "none"/network = "egress"/; s/^egress_hosts = ""/egress_hosts = "opencode.ai"/' .specstar/config.toml
-git commit -qam "Allow egress to opencode.ai"
+specstar doctor                    # Docker ok? Ollama up? model pulled? (else: ollama pull qwen3:8b)
 specstar serve                     # http://127.0.0.1:4310 → Composer → Approvals
 ```
 
@@ -40,8 +40,8 @@ specstar serve                     # http://127.0.0.1:4310 → Composer → Appr
 | File | Default |
 | --- | --- |
 | `.specstar/prompts/*.md` | four agent prompts |
-| `.specstar/config.toml` | runner `opencode`, model `opencode/big-pickle`, `fallback_runner = "scripted"` |
-| | `network = "none"`, `egress_hosts = ""`, `auto_approve_plans = false` |
+| `.specstar/config.toml` | runner `opencode`, model `ollama/qwen3:8b`, `fallback_runner = "scripted"` |
+| | `network = "ollama"` (still `--network none`), `ollama_url = "http://127.0.0.1:11434"`, `auto_approve_plans = false` |
 | | ownership: implementor not in `tests/ features/ .specstar/`; tester only in `tests/` |
 | | `[remote] transport = "local"`, `host = ""` |
 | `features/0001-hello-specstar.md` | sample spec (skip with `--no-sample`) |
@@ -53,7 +53,16 @@ specstar feature new greet --title "Greet by name" --body-file greet.md
 specstar approve        # plan gate, or merge an open spec PR
 ```
 
-Free-tier rate limits (HTTP 429) are retried: `SPECSTAR_RATE_LIMIT_RETRIES` (default 6) × `SPECSTAR_RATE_LIMIT_WAIT_MS` (default 60000).
+### Presets
+
+| `specstar init …` | Model | Network |
+| --- | --- | --- |
+| *(default)* `--preset ollama` | `ollama/qwen3:8b`, local | `ollama`: no network, one socket to `ollama_url` |
+| `--preset cloud-free` | `opencode/big-pickle`, free cloud, no key | `egress` to `opencode.ai` only |
+
+Change the model per role: `specstar agent set implementor --model ollama/<tag>`. The demo above used `cloud-free`; the Ollama default has not been recorded.
+
+Cloud free tier: HTTP 429 is retried: `SPECSTAR_RATE_LIMIT_RETRIES` (default 6) × `SPECSTAR_RATE_LIMIT_WAIT_MS` (default 60000).
 
 ## Isolation
 
@@ -61,12 +70,19 @@ Free-tier rate limits (HTTP 429) are retried: `SPECSTAR_RATE_LIMIT_RETRIES` (def
 | --- | --- | --- | --- |
 | Sees | `git archive` of `main`, no `.git` | same | merged tree |
 | May write | app tree (not `tests/ features/ .specstar/`) | `tests/` only | nothing |
-| Network | `--network none`, or `egress` via allowlist | same | same |
+| Network | `--network none` (Ollama via one unix socket), or `egress` via allowlist | same | same |
 
 Specstar diffs each tree, rejects ownership violations, and makes every commit itself.
 
 ```toml
-network = "egress"            # default "none"
+network = "ollama"            # default: docker --network none + a unix socket to ollama_url
+ollama_url = "http://127.0.0.1:11434"
+```
+
+How `ollama` works: Specstar listens on a temporary unix socket that forwards to `ollama_url` only, mounts that one socket into the container, and a tiny relay there serves it on `127.0.0.1:11434`. OpenCode gets an `ollama` provider (`@ai-sdk/openai-compatible`) through `OPENCODE_CONFIG_CONTENT`. The container has no network interface: nothing else is reachable. Needs Docker on Linux (unix sockets do not cross Docker Desktop's VM on macOS/Windows; use `cloud-free` there, or a Linux builder).
+
+```toml
+network = "egress"            # cloud models; default "none"
 egress_hosts = "opencode.ai"  # HTTPS CONNECT on 443 only; empty list is refused
 ```
 
@@ -84,7 +100,7 @@ user = "specstar"
 identity = "~/.ssh/specstar_ed25519"
 ```
 
-Specstar keeps the clone locally and runs only the coding CLI over SSH, on a host that sees the same path.
+Specstar keeps the clone locally and runs only the coding CLI over SSH, on a host that sees the same path. A remote machine with a GPU is the natural home for Ollama: `ollama_url` is then read on that host, so keep `http://127.0.0.1:11434` and run `ollama serve` there.
 
 ## Landing and spec PRs
 
@@ -106,7 +122,7 @@ A failing suite opens `refs/specstar/suggest/<id>/<n>` (risk `low`/`medium`/`hig
 
 | Command | Shows / does |
 | --- | --- |
-| `specstar init [--no-sample]` | scaffold and commit config, prompts, sample spec |
+| `specstar init [--no-sample] [--preset ollama\|cloud-free]` | scaffold and commit config, prompts, sample spec |
 | `specstar serve` / `start` | studio + API (`start` inits first) |
 | `specstar feature new <slug> --title … --body-file …` | create spec, run to the plan gate |
 | `specstar approve [run]` | pass the plan gate or merge the open spec PR |
@@ -115,6 +131,7 @@ A failing suite opens `refs/specstar/suggest/<id>/<n>` (risk `low`/`medium`/`hig
 | `specstar ui` | full-screen view (`1`–`5`, `j`/`k`, `q`); `--once` prints one frame |
 | `specstar agent set <agent> --runner … --model …` | per-role runner and model |
 | `specstar agent prompt <agent> --file …` | prompt edit as its own commit |
+| `specstar doctor` | Docker, Ollama reachable, model pulled; exit 1 + the fix if not |
 | `specstar sandbox doctor` / `probe` | Dockerfile + docker argv / run a test container |
 | `specstar runner argv --runner … --model …` | print the exact coding-CLI argv |
 

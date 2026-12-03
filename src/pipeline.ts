@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { checkOllama, ollamaTag, type OllamaCheck } from "./ollama.js";
 import { commitWorktree, diffAgainstCommit, exportAgentTree, type AgentTree } from "./worktree.js";
 import {
   AGENT_NAMES,
@@ -9,6 +10,7 @@ import {
   saveConfig,
   type AgentName,
   type Config,
+  type Preset,
   type Risk,
   type RunnerKind,
 } from "./config.js";
@@ -123,7 +125,7 @@ export type Emit = (type: string, data: unknown) => void;
 
 const RISK_RANK: Record<"none" | Risk, number> = { none: 0, low: 1, medium: 2, high: 3 };
 
-export async function initRepo(repo: string, opts: { force?: boolean; sample?: boolean } = {}): Promise<{ commit: string; created: boolean }> {
+export async function initRepo(repo: string, opts: { force?: boolean; sample?: boolean; preset?: Preset } = {}): Promise<{ commit: string; created: boolean }> {
   await mkdir(repo, { recursive: true });
   await mkdir(join(repo, ".specstar"), { recursive: true });
   if (!(await hasGit(repo))) {
@@ -138,7 +140,7 @@ export async function initRepo(repo: string, opts: { force?: boolean; sample?: b
   if (existing && !opts.force) {
     return { commit: existing, created: false };
   }
-  const config = defaultConfig();
+  const config = defaultConfig(opts.preset ?? "ollama");
   await saveConfig(repo, config);
   await mkdir(join(repo, ".specstar", "prompts"), { recursive: true });
   for (const name of AGENT_NAMES) {
@@ -534,6 +536,7 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
       fallbackReason: selection.fallbackReason,
       network: config.network,
       egressHosts: config.egressHosts,
+      ollamaUrl: config.ollamaUrl,
     });
     const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
     cloneRecord.echoedPort = verdict.sandboxPort;
@@ -559,6 +562,7 @@ async function doVerify(repo: string, run: RunState, emit?: Emit): Promise<boole
     fallbackReason: selection.fallbackReason,
     network: config.network,
     egressHosts: config.egressHosts,
+    ollamaUrl: config.ollamaUrl,
   });
   const verdict = await runPreparedAgent(repo, run, feature, "verifier", "verify", sandbox, suite);
   cloneRecord.echoedPort = verdict.sandboxPort;
@@ -842,15 +846,28 @@ function remoteFor(config: Config, runner: string): { host: string; user: string
 
 async function withEffectiveAgents(config: Config): Promise<Config> {
   const next = structuredClone(config);
+  let ollama: OllamaCheck | undefined;
   for (const name of AGENT_NAMES) {
     const agent = next.agents[name];
     if (agent.runner === "scripted") continue;
     const remote = next.remote.transport === "ssh" && next.remote.host;
     if (remote) continue;
     const found = await execCommandExists(agent.runner);
-    if (found) continue;
-    agent.runner = "scripted";
-    agent.model = "scripted-deterministic";
+    if (!found) {
+      agent.runner = "scripted";
+      agent.model = "scripted-deterministic";
+      continue;
+    }
+    const tag = ollamaTag(agent.model);
+    if (tag) {
+      ollama ??= await checkOllama(next.ollamaUrl, tag);
+      const check = ollama.tag === tag ? ollama : await checkOllama(next.ollamaUrl, tag);
+      if (check.state !== "ok") {
+        warnOllamaFallback(check);
+        agent.runner = "scripted";
+        agent.model = "scripted-deterministic";
+      }
+    }
   }
   return next;
 }
@@ -1028,4 +1045,13 @@ function pidAlive(pid: number): boolean {
 
 export function featureRefFor(id: string): string {
   return featureRef(id);
+}
+
+let ollamaWarned = false;
+export function warnOllamaFallback(check: OllamaCheck): void {
+  if (ollamaWarned) return;
+  ollamaWarned = true;
+  process.stderr.write(
+    `\n!! specstar: ${check.message}.\n!! Falling back to the scripted runner (no real model). Fix: ${check.fix}\n\n`,
+  );
 }

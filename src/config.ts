@@ -9,6 +9,7 @@ import {
   stringifyToml,
   type TomlTable,
 } from "./toml.js";
+import { OLLAMA_MODEL, OLLAMA_URL } from "./ollama.js";
 import { SpecstarError } from "./util.js";
 
 export const AGENT_NAMES = ["sanity", "implementor", "tester", "verifier"] as const;
@@ -17,7 +18,7 @@ export type RunnerKind = "scripted" | "claude" | "codex" | "opencode";
 export type Risk = "low" | "medium" | "high";
 export type MaxRisk = "none" | Risk;
 export type SandboxMode = "auto" | "docker" | "local";
-export type NetworkMode = "none" | "egress";
+export type NetworkMode = "none" | "egress" | "ollama";
 
 export interface AgentConfig {
   model: string;
@@ -47,6 +48,7 @@ export interface Config {
   testTimeoutMs: number;
   fallbackRunner: "scripted";
   network: NetworkMode;
+  ollamaUrl: string;
   egressHosts: string[];
   ownership: OwnershipConfig;
   remote: RemoteConfig;
@@ -54,19 +56,23 @@ export interface Config {
 }
 
 export const FREE_MODEL = "opencode/big-pickle";
+export const DEFAULT_MODEL = OLLAMA_MODEL;
+export type Preset = "ollama" | "cloud-free";
+export const PRESETS = new Set<Preset>(["ollama", "cloud-free"]);
 
 const RUNNERS = new Set<RunnerKind>(["scripted", "claude", "codex", "opencode"]);
 const RISKS = new Set<MaxRisk>(["none", "low", "medium", "high"]);
 const SANDBOXES = new Set<SandboxMode>(["auto", "docker", "local"]);
-const NETWORKS = new Set<NetworkMode>(["none", "egress"]);
+const NETWORKS = new Set<NetworkMode>(["none", "egress", "ollama"]);
 
 export function configPath(repo: string): string {
   return join(repo, ".specstar", "config.toml");
 }
 
-export function defaultConfig(): Config {
+export function defaultConfig(preset: Preset = "ollama"): Config {
+  const cloud = preset === "cloud-free";
   const agent = (name: AgentName): AgentConfig => ({
-    model: FREE_MODEL,
+    model: cloud ? FREE_MODEL : DEFAULT_MODEL,
     runner: "opencode",
     prompt: `.specstar/prompts/${name}.md`,
   });
@@ -79,8 +85,9 @@ export function defaultConfig(): Config {
     maxAutoRounds: 3,
     testTimeoutMs: 600000,
     fallbackRunner: "scripted",
-    network: "none",
-    egressHosts: [],
+    network: cloud ? "egress" : "ollama",
+    ollamaUrl: OLLAMA_URL,
+    egressHosts: cloud ? ["opencode.ai"] : [],
     ownership: {
       implementorForbidden: ["tests", "features", ".specstar"],
       testerRoot: "tests",
@@ -111,6 +118,7 @@ export function configToToml(config: Config): string {
     test_timeout_ms: config.testTimeoutMs,
     fallback_runner: config.fallbackRunner,
     network: config.network,
+    ollama_url: config.ollamaUrl,
     egress_hosts: config.egressHosts.join(","),
     ownership: {
       implementor_forbidden: config.ownership.implementorForbidden.join(","),
@@ -135,7 +143,8 @@ export function configToToml(config: Config): string {
   }
   return (
     "# Specstar repository configuration.\n" +
-    "# Agents default to OpenCode's free model opencode/big-pickle.\n" +
+    "# Agents default to a local Ollama model through OpenCode (ollama/qwen3:8b).\n" +
+    "# Cloud alternative: specstar init --preset cloud-free (opencode/big-pickle, network = egress).\n" +
     "# If that binary is missing and [remote] is local, Specstar uses fallback_runner.\n" +
     "# Switch a role with: specstar agent set implementor --runner claude --model claude-sonnet-4-5\n" +
     "# Or Codex: specstar agent set implementor --runner codex --model gpt-5.4\n" +
@@ -145,6 +154,8 @@ export function configToToml(config: Config): string {
     "#   user = \"specstar\"\n" +
     "#   identity = \"~/.ssh/specstar_ed25519\"\n" +
     "# network = \"none\" runs agents with docker --network none.\n" +
+    "# network = \"ollama\" is still docker --network none: only a unix socket to ollama_url is mounted.\n" +
+    "#   ollama_url is read on this machine (or on the [remote] host over SSH).\n" +
     "# network = \"egress\" allows only egress_hosts through a CONNECT proxy on port 443.\n" +
     "#   egress_hosts = \"opencode.ai\"\n" +
     "# Docker is required. --unsafe-local is the dev/CI escape hatch; it is not a config key.\n" +
@@ -175,6 +186,7 @@ export async function loadConfig(repo: string): Promise<Config> {
     testTimeoutMs: numberField(parsed, "test_timeout_ms", base.testTimeoutMs),
     fallbackRunner: "scripted",
     network: enumField(parsed, "network", NETWORKS, base.network),
+    ollamaUrl: stringField(parsed, "ollama_url", base.ollamaUrl),
     egressHosts: readEgressHosts(parsed, base),
     ownership: readOwnership(parsed, base),
     remote: readRemote(parsed, base),

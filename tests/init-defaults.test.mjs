@@ -4,20 +4,20 @@ import { join } from "node:path";
 import test from "node:test";
 import { git, jsonBlock, remove, setConfig, specstar, tempDir } from "./harness.mjs";
 
-test("init scaffolds prompts, ownership, a free-model default, and a sample feature", async () => {
+test("init scaffolds prompts, ownership, a local-model default, and a sample feature", async () => {
   const dir = await tempDir("init-defaults-");
   try {
     const init = await specstar(["init", "--repo", dir, "--json"]);
     assert.equal(init.code, 0, init.stderr);
     const config = await readFile(join(dir, ".specstar", "config.toml"), "utf8");
-    assert.match(config, /model = "opencode\/big-pickle"/);
+    assert.match(config, /model = "ollama\/qwen3:8b"/);
     assert.match(config, /runner = "opencode"/);
     assert.match(config, /fallback_runner = "scripted"/);
     assert.match(config, /implementor_forbidden = "tests,features,\.specstar"/);
     assert.match(config, /tester_root = "tests"/);
     assert.match(config, /transport = "local"/);
     assert.match(config, /host = ""/);
-    assert.match(config, /network = "none"/);
+    assert.match(config, /network = "ollama"/);
     assert.match(config, /egress_hosts = ""/);
     for (const name of ["sanity", "implementor", "tester", "verifier"]) {
       const prompt = await readFile(join(dir, ".specstar", "prompts", `${name}.md`), "utf8");
