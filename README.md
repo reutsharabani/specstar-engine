@@ -1,8 +1,12 @@
 # Specstar
 
-<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo: a task app built from three specs by a live free model in Docker." width="720"></a>
+<a href="docs/demo/specstar.mp4"><img src="docs/demo/poster.png" alt="Specstar demo: a live free model builds specs; a conflicting spec is rejected." width="720"></a>
 
-**Demo** · [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) · 2:59 · a small task app in three specs: core module → saved CLI → tags and filters. Recorded before the local default: live `opencode/big-pickle` (free cloud, `--preset cloud-free`) in Docker, egress only to `opencode.ai`, plans approved in the studio. Model work at 46×, free-tier rate-limit waits (43 retries) at 160×; the clock is real time (~56 min). All 19 blackbox cases pass at the end.
+**Demo** · [`docs/demo/specstar.mp4`](docs/demo/specstar.mp4) · 2:58 · live `opencode/big-pickle` (free cloud, `--preset cloud-free`) in Docker, egress only to `opencode.ai`. Four specs; **0003 is rejected at the gate**, then lands as 0004 with `supersedes`. Model work at 40×, 0002 at 12×; the clock is real time (~13 min). 15 blackbox cases pass at the end.
+
+| Rejected | Behaviours |
+| --- | --- |
+| ![Rejected at sanity](docs/demo/rejected.png) | ![Behaviours](docs/demo/behaviours.png) |
 
 ```mermaid
 flowchart LR
@@ -43,6 +47,7 @@ specstar serve                     # http://127.0.0.1:4310 → Composer → Appr
 | `.specstar/config.toml` | runner `opencode`, model `ollama/qwen3:8b`, `fallback_runner = "scripted"` |
 | | `network = "ollama"` (still `--network none`), `ollama_url = "http://127.0.0.1:11434"`, `auto_approve_plans = false` |
 | | ownership: implementor not in `tests/ features/ .specstar/`; tester only in `tests/` |
+| | `spec_rewrite = "modify"` (`off` = use specs raw; frontmatter `rewrite:` overrides per feature) |
 | | `[remote] transport = "local"`, `host = ""` |
 | `features/0001-hello-specstar.md` | sample spec (skip with `--no-sample`) |
 
@@ -102,6 +107,21 @@ identity = "~/.ssh/specstar_ed25519"
 
 Specstar keeps the clone locally and runs only the coding CLI over SSH, on a host that sees the same path. A remote machine with a GPU is the natural home for Ollama: `ollama_url` is then read on that host, so keep `http://127.0.0.1:11434` and run `ollama serve` there.
 
+## Spec rewrite
+
+| `spec_rewrite` | Sanity gate | Raw text |
+| --- | --- | --- |
+| `modify` (default) | rewrites into Intent / Behaviour / Anchors; commits it with a `Spec-Rewrite` trailer | kept as reference at `refs/specstar/raw/<id>`; never given to implementor or tester |
+| `off` | validates only; unclear specs are still rejected | the spec as written |
+
+## Rejection
+
+A run that cannot land shows **Rejected** on its pipeline step (studio and `specstar ui`): sanity, ownership (offending paths) or verify (failed cases, expected vs got, risk). Verify failures open a spec PR: merge or dismiss it.
+
+## Behaviours
+
+Each `## Anchors` entry maps to the blackbox case that asserts it. Coverage is derived (declared `anchors` in `tests/manifest.json`, else case-name match), shown as pass / fail / untested / unrun, with the feature that supersedes it.
+
 ## Landing and spec PRs
 
 ```
@@ -128,6 +148,10 @@ A failing suite opens `refs/specstar/suggest/<id>/<n>` (risk `low`/`medium`/`hig
 | `specstar approve [run]` | pass the plan gate or merge the open spec PR |
 | `specstar status` | pipeline, features, spec PRs, agents, sandbox |
 | `specstar log` | provenance timeline with trailers |
+| `specstar behaviours [id] [--run]` | anchors → covering test case → pass / fail / untested / unrun |
+| `specstar spec-pr reject\|merge <id>` | dismiss or merge an open spec PR |
+| `specstar spec diff <id>` | raw → rewritten spec |
+| `specstar feature new … --rewrite modify\|off` | per-feature override |
 | `specstar ui` | full-screen view (`1`–`5`, `j`/`k`, `q`); `--once` prints one frame |
 | `specstar agent set <agent> --runner … --model …` | per-role runner and model |
 | `specstar agent prompt <agent> --file …` | prompt edit as its own commit |
@@ -145,6 +169,9 @@ A failing suite opens `refs/specstar/suggest/<id>/<n>` (risk `low`/`medium`/`hig
 | POST | `/api/features` | create and start a feature |
 | POST | `/api/runs/:id/approve` | pass the current gate |
 | POST | `/api/spec-prs/:id/:n/merge` | merge a spec PR |
+| POST | `/api/spec-prs/:id/:n/reject` | dismiss a spec PR |
+| GET | `/api/behaviours` | anchors vs cases (`POST /api/behaviours/run` runs the suite) |
+| GET | `/api/features/:id/rewrite` | raw vs rewritten spec and diff |
 | PUT | `/api/agents/:name/prompt` | commit a new prompt |
 
 ## Runners
